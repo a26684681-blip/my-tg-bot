@@ -1444,10 +1444,10 @@ def plan_lines(pid):
              f"Agent: {p['tasks']} task{'s' if p['tasks'] > 1 else ''} / day · up to {p['steps']} steps and "
              f"{fmt_tokens(p['task_tokens'])} tokens each"]
     if pid == "free":
-        lines += ["Image upload: paid plans only", "Web search & voice notes: Premium &amp; up"]
+        lines += ["Image upload: paid plans only", "Web search &amp; voice notes: Premium &amp; up"]
     elif pid == "ultra":
-        lines += ["Upload &amp; import .zip projects (up to 20 MB)", "Everything in Premium",
-                  "Unlimited image uploads", "The largest allowance, for the heaviest building"]
+        lines += ["Upload &amp; import .zip projects (up to 20 MB)", "Unlimited image uploads",
+                  "Live web search &amp; fetch", "Voice-note transcription"]
     else:
         lines += ["Upload &amp; import .zip projects (up to 20 MB)", f"{p['images']} image uploads / day"]
         if pid == "premium":
@@ -1467,11 +1467,10 @@ def view_plans(uid):
               "Existing projects are never deleted on expiry.\n"
               "Pay in USDT (BEP-20). Exact amounts are credited automatically.")
     rows = []
-    if uid != ADMIN_ID:
-        for pid, p in PLANS.items():
-            if p["price"]:
-                verb = "Renew" if pid == mine else "Get"
-                rows.append([Btn(f"{verb} {p['name']} · ${p['price']}", callback_data=f"buy:{pid}")])
+    for pid, p in PLANS.items():      # buy buttons for everyone, the owner included (so payments can be tested)
+        if p["price"]:
+            verb = "Renew" if pid == mine and uid != ADMIN_ID else "Get"
+            rows.append([Btn(f"{verb} {p['name']} · ${p['price']}", callback_data=f"buy:{pid}")])
     rows.append([Btn("📊 My usage", callback_data="usage"), Btn("⬅️ Back", callback_data="panel")])
     return text, Markup(rows)
 
@@ -1755,8 +1754,9 @@ async def show(q, text, markup=None):
     try:
         await q.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
                                   link_preview_options=NO_PREVIEW)
-    except BadRequest:
-        pass
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            log.warning("menu edit failed: %s", e)   # was silent: a failed edit looked like a dead button
 
 
 def stop_current(uid):
@@ -1827,7 +1827,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(q, *view_usage(uid))
     elif d.startswith("buy:"):
         plan = d.split(":", 1)[1]
-        if plan not in PLANS or uid == ADMIN_ID:
+        if plan not in PLANS or not PLANS[plan]["price"]:
             return
         try:
             old = open_order(uid)
