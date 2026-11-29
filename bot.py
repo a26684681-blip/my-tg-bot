@@ -1441,7 +1441,10 @@ EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": (
                "back": ("⬅️", "Back (all menus)"), "chat": ("💬", "Chat"), "agent": ("🤖", "Agent"),
                "projects": ("📁", "My projects"), "sites": ("🌐", "Sites"), "zip": ("📦", "Download ZIP"),
                "newchat": ("🆕", "New chat"), "stop": ("🛑", "Stop"), "help": ("❓", "Help"),
-               "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis")}
+               "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis"),
+               "new": ("➕", "New project"), "delete": ("🗑", "Delete / Take down"),
+               "folder": ("📂", "Project in the list"), "submit": ("✅", "Submit transaction ID"),
+               "retry": ("🔁", "Submit again")}
 
 
 def emoji_id(slot):
@@ -1454,16 +1457,18 @@ def emoji_html(slot):
     return f'<tg-emoji emoji-id="{eid}">{default}</tg-emoji>' if eid else default
 
 
-def emoji_button(slot, text, callback_data, green=False):
-    """Button with the slot's emoji (custom icon if set). Needs python-telegram-bot 22.7+ for the custom
-    icon and the green colour; older versions fall back to a plain button with the normal emoji."""
+def emoji_button(slot, text, callback_data=None, green=False, url=None):
+    """Button with the slot's emoji (custom icon if set); a link button when url is given. Needs
+    python-telegram-bot 22.7+ for the custom icon and the green colour; older versions fall back to a
+    plain button with the normal emoji."""
     eid, default = emoji_id(slot), EMOJI_SLOTS[slot][0]
+    target = dict(url=url) if url else dict(callback_data=callback_data)
     attempts = [(text, dict(icon_custom_emoji_id=eid))] if eid else []
     attempts.append((f"{default} {text}", {}))
     for label, extra in attempts:
         for colour in ([dict(style="success")] if green else []) + [{}]:
             try:
-                return Btn(label, callback_data=callback_data, **extra, **colour)
+                return Btn(label, **target, **extra, **colour)
             except TypeError:
                 continue
 
@@ -1541,7 +1546,7 @@ def view_usage(uid):
     r = db.fetchone("SELECT expires FROM accounts WHERE user_id=?", (uid,))
     def cap(n):
         return fmt_tokens(n) if n is not None else "no limit"
-    lines = [f"📊 <b>Usage · {p['name']}</b>"]
+    lines = [f"{emoji_html('usage')} <b>Usage · {p['name']}</b>"]
     if uid != ADMIN_ID and plan_id(uid) != "free":
         lines.append(f"Expires: {date_str(r[0])}")
     lines += [f"Tokens, 7 days: {fmt_tokens(used(uid, 'tokens', 7 * DAY))} of {cap(p['week'])}",
@@ -1575,8 +1580,8 @@ def view_order(order, replaces=None):
             f"This request is valid for {left} more minutes. Submit your transaction ID once you have sent it.\n\n"
             f"Paid but not credited? Send {support}your order number #{order['id']} and your transaction ID, "
             "and it'll be verified by hand.")
-    return text, Markup([[Btn("✅ Submit transaction ID", callback_data=f"pay:tx:{order['id']}")],
-                         [Btn("⬅️ Plans", callback_data="plans")]])
+    return text, Markup([[emoji_button("submit", "Submit transaction ID", f"pay:tx:{order['id']}")],
+                         [emoji_button("back", "Plans", "plans")]])
 
 
 async def notify_owner(context, text, markup=None):
@@ -1598,7 +1603,7 @@ async def submit_tx(update, context, oid, text):
         await update.message.reply_text("Still checking your last submission.")
         return
     checking.add(uid)
-    again = Markup([[Btn("🔁 Submit again", callback_data=f"pay:tx:{oid}")]])
+    again = Markup([[emoji_button("retry", "Submit again", f"pay:tx:{oid}")]])
     try:
         sent = await update.message.reply_text("🔎 Checking the blockchain…")
         for attempt in range(6):
@@ -1882,7 +1887,7 @@ async def show_panel(q, uid, notice=""):
 def view_admin(uid):
     ms = model_order(brain=get_state(uid)["mode"] == "brain")
     media = welcome_media()
-    text = ("🛠 <b>Admin</b>\n\n"
+    text = (f"{emoji_html('admin')} <b>Admin</b>\n\n"
             f"Model: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}\n"
             f"Public URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}\n"
             f"Payments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'}\n"
@@ -1903,7 +1908,7 @@ def view_emojis():
         rows.append([Btn(f"{default} Set {label} · {state}", callback_data=f"emoji:set:{slot}"),
                      Btn("↩️", callback_data=f"emoji:reset:{slot}")])
     rows.append([emoji_button("back", "Back", "admin")])
-    return ("✨ <b>Premium emojis</b>\nTap a slot, then send me one message with the Premium emoji you want "
+    return (f"{emoji_html('emojis')} <b>Premium emojis</b>\nTap a slot, then send me one message with the Premium emoji you want "
             "there (you need Telegram Premium to send one). ↩️ goes back to the normal emoji.\n\n"
             "They show on the control panel buttons, the Back buttons of every menu, and in the plans menu "
             "(the diamond on each paid plan and its buy button)."), Markup(rows)
@@ -1933,24 +1938,26 @@ async def save_emoji(update, slot, eid):
 
 def view_projects(uid):
     st, names = get_state(uid), list_projects(uid)
-    rows = [[Btn(("✅ " if n == st["project"] else "") + f"📂 {n}", callback_data=f"proj:open:{n}"),
-             Btn("🗑", callback_data=f"proj:del:{n}")] for n in names[:100]]
-    rows += [[Btn("➕ New project", callback_data="proj:new"), emoji_button("sites", "Sites", "sites")],
+    rows = [[emoji_button("folder", ("✅ " if n == st["project"] else "") + n, f"proj:open:{n}"),
+             emoji_button("delete", "Delete", f"proj:del:{n}")] for n in names[:100]]
+    rows += [[emoji_button("new", "New project", "proj:new"), emoji_button("sites", "Sites", "sites")],
              [emoji_button("back", "Back", "panel")]]
-    return ("📁 <b>Projects</b>\nTap to open (switches to Agent), 🗑 to delete." if names
-            else "📁 <b>Projects</b>\nNo projects yet."), Markup(rows)
+    head = f"{emoji_html('projects')} <b>Projects</b>\n"
+    return (head + (f"Tap to open (switches to Agent), {emoji_html('delete')} to delete." if names
+                    else "No projects yet.")), Markup(rows)
 
 
 def view_sites(uid):
     rows_db = db.fetchall("SELECT slug, project FROM sites WHERE chat_id=? ORDER BY ts DESC LIMIT 100", (uid,))
     base, kb = site_base(), []
     for slug, project in rows_db:
-        link = (Btn(f"🌐 {project}", url=f"{base}/s/{slug}/") if base
-                else Btn(f"🌐 {project}", callback_data="noop"))
-        kb.append([link, Btn("🗑 Take down", callback_data=f"site:off:{slug}")])
+        link = (emoji_button("sites", project, url=f"{base}/s/{slug}/") if base
+                else emoji_button("sites", project, "noop"))
+        kb.append([link, emoji_button("delete", "Take down", f"site:off:{slug}")])
     kb.append([emoji_button("back", "Back", "panel")])
-    return ("🌐 <b>Published sites</b>\nTap a name to open it." if rows_db
-            else "🌐 <b>Published sites</b>\nNothing published yet. Use 🤖 Agent and ask for a website."), Markup(kb)
+    head = f"{emoji_html('sites')} <b>Published sites</b>\n"
+    return (head + ("Tap a name to open it." if rows_db
+                    else f"Nothing published yet. Use {emoji_html('agent')} Agent and ask for a website.")), Markup(kb)
 
 
 def view_models():
@@ -1959,7 +1966,8 @@ def view_models():
     rows.append([Btn(("✅ " if cur not in MODELS else "") + "Auto (list order, falls back on errors)",
                      callback_data="model:auto")])
     rows.append([emoji_button("back", "Back", "admin")])
-    return "🤖 <b>Model</b>\nThe picked model is tried first. Gemma can't use Agent tools.", Markup(rows)
+    return (f"{emoji_html('model')} <b>Model</b>\nThe picked model is tried first. Gemma can't use Agent tools.",
+            Markup(rows))
 
 
 async def show(q, text, markup=None):
