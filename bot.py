@@ -1712,7 +1712,9 @@ async def submit_tx(update, context, oid, text):
 
 # ---------- TON payments (Tonkeeper, any TON wallet) ----------
 # Env: TON_ADDRESS (your TON wallet; TON payments are off without it)
-TON_ADDRESS = os.environ.get("TON_ADDRESS", "").strip()
+# Tolerant lookup: TON_ADDRESS, ton-address, TON ADDRESS ... all work; quotes and spaces around the value are dropped.
+TON_ADDRESS = next((v.strip().strip("\"'").strip() for k, v in os.environ.items()
+                    if re.sub(r"[^A-Z]", "", k.upper()) == "TONADDRESS" and v.strip()), "")
 TONCENTER = "https://toncenter.com/api/v2"
 TON_TOLERANCE = 10_000_000          # 0.01 TON short is accepted (rounding)
 _ton_rate = {"v": 0.0, "ts": 0.0}
@@ -1724,18 +1726,28 @@ def http_json(url, headers=None):
         return json.load(resp)
 
 
+_RATE_SOURCES = (   # first one that answers wins; several, because some hosts are blocked or rate-limited per region
+    ("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd",
+     lambda d: d["the-open-network"]["usd"]),
+    ("https://www.okx.com/api/v5/market/ticker?instId=TON-USDT", lambda d: d["data"][0]["last"]),
+    ("https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=TON-USDT", lambda d: d["data"]["price"]),
+    ("https://api.binance.com/api/v3/ticker/price?symbol=TONUSDT", lambda d: d["price"]),
+    ("https://api.bybit.com/v5/market/tickers?category=spot&symbol=TONUSDT", lambda d: d["result"]["list"][0]["lastPrice"]),
+)
+
+
 def ton_usd():
-    """Price of 1 TON in USD (cached 5 min); the last known price is used if a fetch fails."""
+    """Price of 1 TON in USD (cached 5 min); the last known price is used if every source fails."""
     if time.time() - _ton_rate["ts"] < 300 and _ton_rate["v"]:
         return _ton_rate["v"]
-    try:
-        v = float(http_json("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd")
-                  ["the-open-network"]["usd"])
-        if v > 0:
-            _ton_rate.update(v=v, ts=time.time())
-            return v
-    except Exception as e:
-        log.warning("TON rate fetch failed: %s", str(e)[:150])
+    for url, pick in _RATE_SOURCES:
+        try:
+            v = float(pick(http_json(url)))
+            if v > 0:
+                _ton_rate.update(v=v, ts=time.time())
+                return v
+        except Exception as e:
+            log.warning("TON rate from %s failed: %s", url.split("/")[2], str(e)[:120])
     return _ton_rate["v"]
 
 
@@ -1929,6 +1941,21 @@ async def cmd_stats(update, context):
         "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
         "/ban <user_id> · /unban <user_id> · /refund <user_id> <charge_id>\n/allsites · /takedown <slug>\n"
         "/setmsg · /getmsg · /resetmsg — edit the plans texts")
+
+
+BUILD = "2026-11-29-r9"
+STARTED = time.time()
+
+
+@owner_only
+async def cmd_diag(update, context):
+    """What this running process sees: names only, never values."""
+    names = sorted(k for k in os.environ if any(w in k.upper() for w in ("TON", "PAY", "STARS", "ADMIN", "PUBLIC")))
+    await update.message.reply_text(
+        f"Build: {BUILD}\nStarted: {date_str(STARTED)} ({int((time.time() - STARTED) // 60)} min ago)\n"
+        f"TON_ADDRESS read: {'yes, ' + str(len(TON_ADDRESS)) + ' chars' if TON_ADDRESS else 'NO'}\n"
+        f"PAY_ADDRESS read: {'yes' if PAY_ADDRESS else 'NO'}\n"
+        f"Env names it can see: {', '.join(repr(n) for n in names) or 'none'}")
 
 
 @owner_only
@@ -2819,7 +2846,7 @@ def main():
                       ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
                       ("search", cmd_search), ("image", cmd_image),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
-                      ("stats", cmd_stats), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
+                      ("stats", cmd_stats), ("diag", cmd_diag), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
                       ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
                       ("refund", cmd_refund), ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
         app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
