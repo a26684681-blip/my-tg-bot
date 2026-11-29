@@ -3,7 +3,7 @@
 Env: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, ADMIN_CHAT_ID (required; the owner)
      PAY_ADDRESS (your BEP-20 wallet; payments are off without it) · SUPPORT_HANDLE · BOT_NAME · BSC_RPC_URLS
      DATABASE_URL (Postgres, optional) · PUBLIC_URL (or RAILWAY_PUBLIC_DOMAIN) · GEMINI_MODELS
-     GEMINI_IMAGE_MODEL · SYSTEM_PROMPT · GEMINI_RPM · GEMINI_CONCURRENCY · WORKERS · IMAGE_GEN_DAILY
+     SYSTEM_PROMPT · GEMINI_RPM · GEMINI_CONCURRENCY · WORKERS
 """
 import os, io, re, json, time, random, zipfile, threading, logging, asyncio, secrets, string
 import urllib.request, zlib
@@ -39,7 +39,6 @@ WORKERS = int(os.environ.get("WORKERS", "16"))       # AI tasks that may run at 
 BASE_PROMPT = os.environ.get("SYSTEM_PROMPT", "You are a helpful assistant.")
 MODELS = [m.strip() for m in os.environ.get(
     "GEMINI_MODELS", "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemma-4-31b").split(",") if m.strip()]
-IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 CHAT_TOKENS = int(os.environ.get("CHAT_TOKENS", "4000"))     # max reply length in chat
 HISTORY = int(os.environ.get("HISTORY", "60"))               # messages remembered per conversation
@@ -281,7 +280,6 @@ DURATIONS = {1: ("1 day", Decimal("0.12")), 7: ("1 week", Decimal("0.40")), 30: 
 STARS = {"pro": int(os.environ.get("STARS_PRO", "500")),
          "premium": int(os.environ.get("STARS_PREMIUM", "1000")),
          "ultra": int(os.environ.get("STARS_ULTRA", "2500"))}
-IMAGE_GEN_DAILY = int(os.environ.get("IMAGE_GEN_DAILY", "100"))   # hard cap on /image, any paid plan
 
 PAY_ADDRESS = os.environ.get("PAY_ADDRESS", "").strip()
 if PAY_ADDRESS and not re.fullmatch(r"0x[0-9a-fA-F]{40}", PAY_ADDRESS):
@@ -727,39 +725,6 @@ def ask_gemini(uid, system, history, max_tokens, image, models, on_chunk, audio,
                 if started:
                     add_usage(uid, "tokens", spent or prompt_estimate + len(acc) // 4)
     return None
-
-
-def gen_image(prompt):
-    """Returns (image_bytes, mime_type) or (None, error_message)."""
-    for i in range(2):
-        limiter.acquire()
-        try:
-            r = client.models.generate_content(
-                model=IMAGE_MODEL, contents=prompt,
-                config=gt.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
-            cand = r.candidates[0] if r.candidates else None
-            if not cand or not cand.content or not cand.content.parts:
-                return None, "The model didn't return anything."
-            for part in cand.content.parts:
-                data = getattr(part, "inline_data", None)
-                if data and getattr(data, "data", None):
-                    return data.data, getattr(data, "mime_type", "image/png") or "image/png"
-            text = "".join(p.text for p in cand.content.parts if getattr(p, "text", None))
-            return None, text.strip() or "The model didn't return an image for that prompt."
-        except Exception as e:
-            msg = str(e)
-            log.warning("[%s] %s", IMAGE_MODEL, msg[:200])
-            if "503" in msg and i == 0:
-                time.sleep(2)
-                continue
-            if "404" in msg or "NOT_FOUND" in msg:
-                return None, "Image model not found. Set GEMINI_IMAGE_MODEL to a valid name."
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                return None, "The image quota is used up right now. Try again later."
-            return None, "The image model is busy or unavailable right now."
-        finally:
-            limiter.release()
-    return None, "The image model is busy right now."
 
 
 # ---------- Telegram helpers: safe editing, markdown -> HTML, long replies ----------
@@ -1632,7 +1597,7 @@ def view_usage(uid):
                   f"Storage: {storage_used(uid) / MB:.1f} of {p['storage'] // MB} MB"]
         if p["images"] != 0:
             total = p["images"] if p["images"] is not None else "no limit"
-            lines.append(f"Image uploads and pictures, 24 h: {used(uid, 'image', DAY)} of {total}")
+            lines.append(f"Image uploads, 24 h: {used(uid, 'image', DAY)} of {total}")
     return "\n".join(lines), Markup([[emoji_button("diamond", "Subscriptions", "plans")],
                                      [emoji_button("back", "Back", "panel")]])
 
@@ -2498,7 +2463,6 @@ HELP = """<b>Control panel</b>: /start (buttons for everything)
 /projects · /sites — manage projects and published sites
 /zip — download the active project · send a .zip to import one (paid)
 /search &lt;question or link&gt; — live web search and fetch (Premium+)
-/image &lt;prompt&gt; — picture (paid)
 /stop · /continue · /reset
 /unpublish — take the active project's site down
 /plans · /usage · /paysupport — subscriptions
@@ -2620,40 +2584,6 @@ async def cmd_search(update, context):
     await handle_prompt(update, context,
                         f"Use Google Search (and read any link given) for current information and answer "
                         f"concisely, mentioning the main sources by name. Question: {q}", search=True)
-
-
-async def cmd_image(update, context):
-    uid = update.effective_user.id
-    prompt = " ".join(context.args).strip()
-    if not prompt:
-        await update.message.reply_text("Usage: /image a watercolor fox reading a book under a streetlamp")
-        return
-    problem = busy_reason(uid) or access_block(uid, True, False, False)
-    if not problem and uid != ADMIN_ID and used(uid, "gen", DAY) >= IMAGE_GEN_DAILY:
-        problem = f"You've made {IMAGE_GEN_DAILY} pictures in the last 24 hours."
-    if problem:
-        await update.message.reply_text(problem)
-        return
-    add_usage(uid, "image", 1)
-    add_usage(uid, "gen", 1)
-    task, cancel = start_job(uid, lambda p, _cancel: gen_image(p), prompt)
-    try:
-        sent = await update.message.reply_text(f"{SPARKLE[0]} Painting…")
-        try:
-            data, info = await task
-        except asyncio.CancelledError:
-            await safe_edit(sent, "🛑 Stopped.", html_mode=False)
-            return
-    finally:
-        current.pop(uid, None)
-    if data is None:
-        await safe_edit(sent, f"⚠️ {info}", html_mode=False)
-        return
-    try:
-        await sent.delete()
-    except TelegramError:
-        pass
-    await update.message.reply_photo(photo=io.BytesIO(data), caption=f"🎨 {prompt[:900]}")
 
 
 async def on_photo(update, context):
@@ -2783,7 +2713,7 @@ async def post_init(app: Application):
         ("start", "Control panel"), ("chat", "Chat mode"), ("agent", "Agent: build projects and sites"),
         ("plans", "Subscriptions"), ("usage", "My usage"),
         ("new", "Create a project"), ("projects", "Projects"), ("sites", "Published sites"),
-        ("zip", "Download active project"), ("search", "Live web search"), ("image", "Generate a picture"),
+        ("zip", "Download active project"), ("search", "Live web search"),
         ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
         ("reset", "Clear this mode's history"), ("unpublish", "Take the active site down"),
         ("paysupport", "Payment help"), ("help", "All commands")]]
@@ -2845,7 +2775,7 @@ def main():
                       (["agent", "brain"], cmd_brain), ("new", cmd_new), ("projects", cmd_projects),
                       ("sites", cmd_sites), ("zip", cmd_zip), ("unpublish", cmd_unpublish),
                       ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
-                      ("search", cmd_search), ("image", cmd_image),
+                      ("search", cmd_search),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("diag", cmd_diag), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
                       ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
