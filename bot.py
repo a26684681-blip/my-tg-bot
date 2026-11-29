@@ -261,11 +261,11 @@ DAY = 86400
 PLANS = {
     "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=150_000, month=300_000, tasks=1, steps=8, task_tokens=80_000,
                     zip_import=False, images=0, search=False, voice=False),
-    "pro":     dict(name="Pro", price="9.99", projects=20, storage=200 * MB, week=3_000_000, month=10_000_000, tasks=15, steps=12, task_tokens=200_000,
+    "pro":     dict(name="Pro", price="9.99", projects=20, storage=200 * MB, week=3_000_000, month=10_000_000, tasks=15, steps=20, task_tokens=300_000,
                     zip_import=True, images=100, search=False, voice=False),
-    "premium": dict(name="Premium", price="19.99", projects=50, storage=500 * MB, week=None, month=22_000_000, tasks=30, steps=16, task_tokens=350_000,
+    "premium": dict(name="Premium", price="19.99", projects=50, storage=500 * MB, week=None, month=22_000_000, tasks=30, steps=30, task_tokens=500_000,
                     zip_import=True, images=200, search=True, voice=True),
-    "ultra":   dict(name="Ultra", price="49.99", projects=100, storage=1024 * MB, week=None, month=55_000_000, tasks=60, steps=20, task_tokens=600_000,
+    "ultra":   dict(name="Ultra", price="49.99", projects=100, storage=1024 * MB, week=None, month=55_000_000, tasks=60, steps=50, task_tokens=800_000,
                     zip_import=True, images=None, search=True, voice=True),
 }
 # The owner (ADMIN_CHAT_ID) has no limits.
@@ -1473,7 +1473,8 @@ EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": (
                "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis"),
                "new": ("➕", "New project"), "delete": ("🗑", "Delete / Take down"),
                "folder": ("📂", "Project in the list"), "submit": ("✅", "Submit transaction ID"),
-               "retry": ("🔁", "Submit again"), "stars": ("⭐", "Stars (payment button)"), "pay": ("🟢", "Payment screen title")}
+               "retry": ("🔁", "Submit again"), "stars": ("⭐", "Stars (payment button)"),
+               "ton": ("💎", "TON / Tonkeeper (payment button)"), "usdt": ("🟢", "USDT / Binance (payment button)"), "pay": ("🟢", "Payment screen title")}
 
 
 def emoji_id(slot):
@@ -1562,9 +1563,9 @@ def view_duration(uid, plan):
         if STARS.get(plan):
             row.append(emoji_button("stars", f"{stars_price(plan, days)} Stars", f"stars:{plan}:{days}"))
         if TON_ADDRESS or owner:
-            row.append(Btn("💎 TON" + ("" if TON_ADDRESS else " ✗"), callback_data=f"ton:{plan}:{days}" if TON_ADDRESS else "noop"))
+            row.append(emoji_button("ton", "TON" + ("" if TON_ADDRESS else " ✗"), f"ton:{plan}:{days}" if TON_ADDRESS else "noop"))
         if PAY_ADDRESS or owner:
-            row.append(Btn("🟢 USDT" + ("" if PAY_ADDRESS else " ✗"), callback_data=f"buy:{plan}:{days}" if PAY_ADDRESS else "noop"))
+            row.append(emoji_button("usdt", "USDT" + ("" if PAY_ADDRESS else " ✗"), f"buy:{plan}:{days}" if PAY_ADDRESS else "noop"))
         rows.append(row)
     rows.append([emoji_button("back", "Back", "plans")])
     mine = plan_id(uid)
@@ -1582,12 +1583,12 @@ def view_methods(uid, plan, days):
         rows.append([emoji_button("stars", f"Telegram Stars · {stars_price(plan, days)}", f"stars:{plan}:{days}")])
     owner = uid == ADMIN_ID      # the owner also sees methods that aren't set up yet, so a missing env is obvious
     if TON_ADDRESS or owner:
-        rows.append([Btn("💎 TON / Tonkeeper" + ("" if TON_ADDRESS else " (owner: set TON_ADDRESS)"),
-                         callback_data=f"ton:{plan}:{days}" if TON_ADDRESS else "noop")])
+        rows.append([emoji_button("ton", "TON / Tonkeeper" + ("" if TON_ADDRESS else " (owner: set TON_ADDRESS)"),
+                                  f"ton:{plan}:{days}" if TON_ADDRESS else "noop")])
     if PAY_ADDRESS or owner:
-        rows.append([Btn(f"🟢 USDT / Binance (BEP-20) · ${price_usd(plan, days)}"
-                         + ("" if PAY_ADDRESS else " (owner: set PAY_ADDRESS)"),
-                         callback_data=f"buy:{plan}:{days}" if PAY_ADDRESS else "noop")])
+        rows.append([emoji_button("usdt", f"USDT / Binance (BEP-20) · ${price_usd(plan, days)}"
+                                  + ("" if PAY_ADDRESS else " (owner: set PAY_ADDRESS)"),
+                                  f"buy:{plan}:{days}" if PAY_ADDRESS else "noop")])
     rows.append([emoji_button("back", "Back", f"pick:{plan}")])
     return (f"{emoji_html('diamond')} <b>{PLANS[plan]['name']} · {dur_label(days)}</b> — ${price_usd(plan, days)}\n"
             "Choose how to pay:"), Markup(rows)
