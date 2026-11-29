@@ -1,0 +1,2245 @@
+"""Public Telegram AI bot: chat + Agent (builds and publishes websites), subscriptions paid in USDT (BEP-20).
+
+Env: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, ADMIN_CHAT_ID (required; the owner)
+     PAY_ADDRESS (your BEP-20 wallet; payments are off without it) · SUPPORT_HANDLE · BOT_NAME · BSC_RPC_URLS
+     DATABASE_URL (Postgres, optional) · PUBLIC_URL (or RAILWAY_PUBLIC_DOMAIN) · GEMINI_MODELS
+     GEMINI_IMAGE_MODEL · SYSTEM_PROMPT · GEMINI_RPM · GEMINI_CONCURRENCY · WORKERS · IMAGE_GEN_DAILY
+"""
+import os, io, re, json, time, random, zipfile, threading, logging, asyncio, secrets, string
+import urllib.request, zlib
+from contextlib import contextmanager
+from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
+import html as _html
+from pathlib import Path
+from collections import deque
+from dotenv import load_dotenv
+from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup,
+                      BotCommand, LinkPreviewOptions)
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
+                          CallbackQueryHandler, TypeHandler, ContextTypes, filters)
+import google.genai as genai
+from google.genai import types as gt
+from flask import Flask, Response
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("bot")
+
+# ---------- config ----------
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+ADMIN_ID = int(os.environ["ADMIN_CHAT_ID"])          # the owner: unlimited, moderates users and payments
+BOT_NAME = os.environ.get("BOT_NAME", "AI Bot")
+SUPPORT = os.environ.get("SUPPORT_HANDLE", "").strip()
+WORKERS = int(os.environ.get("WORKERS", "16"))       # AI tasks that may run at the same time
+BASE_PROMPT = os.environ.get("SYSTEM_PROMPT", "You are a helpful assistant.")
+MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODELS", "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemma-4-31b").split(",") if m.strip()]
+IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+CHAT_TOKENS = int(os.environ.get("CHAT_TOKENS", "4000"))     # max reply length in chat
+HISTORY = int(os.environ.get("HISTORY", "60"))               # messages remembered per conversation
+GEMINI_RPM = int(os.environ.get("GEMINI_RPM", "12"))
+GEMINI_CONCURRENCY = int(os.environ.get("GEMINI_CONCURRENCY", "4"))
+MAX_FILE = 200_000
+MAX_PROJECT_BYTES = 50 * 1024 * 1024   # one project; plans cap the total
+MAX_ZIP_BYTES = 20 * 1024 * 1024       # Telegram bots can't download more than this
+MAX_PROJECT_MB = MAX_PROJECT_BYTES // (1024 * 1024)
+MAX_ZIP_FILES = 500
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_VOICE_SECONDS, MAX_VOICE_BYTES = 180, 4 * 1024 * 1024
+SPARKLE = ["✦", "✧", "✶", "✷", "✸", "✧"]
+FORMAT_RULE = ("\n\nFormatting: put ALL code in fenced Markdown code blocks and always name the language "
+               "(```python). Use `backticks` for short inline code. Be accurate; if you are unsure, say so "
+               "instead of guessing.")
+
+# ---------- database (sqlite locally, Postgres in production) ----------
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+psycopg = None
+if DATABASE_URL:
+    import psycopg
+else:
+    import sqlite3
+    DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
+    DATA_DIR.mkdir(exist_ok=True)
+
+
+db_lock = threading.RLock()   # serializes DB access across threads; reentrant
+
+
+class DB:
+    def __init__(self):
+        self.pg = bool(DATABASE_URL)
+        self.conn = None
+        self._connect()
+
+    def _connect(self):
+        if self.pg:   # statement_timeout: a dead host fails after 10s instead of hanging the bot
+            self.conn = psycopg.connect(
+                DATABASE_URL, autocommit=True, prepare_threshold=None, connect_timeout=15,
+                options="-c statement_timeout=10000",
+                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
+        else:
+            self.conn = sqlite3.connect(DATA_DIR / "bot.db", check_same_thread=False)
+
+    @contextmanager
+    def transaction(self):
+        """All-or-nothing block; nested calls join the outer transaction."""
+        with db_lock:
+            if getattr(self, "_in_tx", False):
+                yield
+                return
+            if self.pg:
+                self._execute("SELECT 1")          # reconnect now if the connection dropped
+            self._in_tx = True
+            try:
+                if self.pg:
+                    with self.conn.transaction():
+                        yield
+                else:
+                    self.conn.commit()
+                    try:
+                        yield
+                    except BaseException:
+                        self.conn.rollback()
+                        raise
+                    self.conn.commit()
+            finally:
+                self._in_tx = False
+
+    def execute(self, sql, params=()):
+        with db_lock:
+            return self._execute(sql, params)
+
+    def _execute(self, sql, params=()):
+        if not self.pg:
+            return self.conn.execute(sql, params)
+        sql = sql.replace("?", "%s")
+        for attempt in (1, 2):
+            try:
+                cur = self.conn.cursor()
+                cur.execute(sql, params)
+                return cur
+            except (psycopg.OperationalError, psycopg.InterfaceError):
+                if attempt == 2 or getattr(self, "_in_tx", False):
+                    raise
+                log.warning("DB connection lost, reconnecting...")
+                try: self.conn.close()
+                except Exception: pass
+                self._connect()
+
+    def fetchall(self, sql, params=()):
+        with db_lock:
+            return self._execute(sql, params).fetchall()
+
+    def fetchone(self, sql, params=()):
+        with db_lock:
+            return self._execute(sql, params).fetchone()
+
+    def commit(self):
+        if not self.pg and not getattr(self, "_in_tx", False):
+            with db_lock:
+                self.conn.commit()
+
+
+db = DB()
+T_INT = "BIGINT" if db.pg else "INTEGER"
+T_REAL = "DOUBLE PRECISION" if db.pg else "REAL"
+T_BLOB = "BYTEA" if db.pg else "BLOB"
+# Same tables as before (users/projects/project_files/sites), so existing projects and sites carry over.
+for _stmt in (
+    f"CREATE TABLE IF NOT EXISTS users(chat_id {T_INT} PRIMARY KEY, mode TEXT DEFAULT 'chat', project TEXT)",
+    f"CREATE TABLE IF NOT EXISTS projects(chat_id {T_INT}, name TEXT, PRIMARY KEY(chat_id, name))",
+    f"CREATE TABLE IF NOT EXISTS project_files(chat_id {T_INT}, project TEXT, path TEXT, data {T_BLOB}, "
+    f"PRIMARY KEY(chat_id, project, path))",
+    f"CREATE TABLE IF NOT EXISTS sites(slug TEXT PRIMARY KEY, chat_id {T_INT}, project TEXT, ts {T_REAL})",
+    "CREATE UNIQUE INDEX IF NOT EXISTS sites_proj_idx ON sites(chat_id, project)",
+    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
+    f"CREATE TABLE IF NOT EXISTS accounts(user_id {T_INT} PRIMARY KEY, plan TEXT DEFAULT 'free', "
+    f"expires {T_REAL} DEFAULT 0, banned INTEGER DEFAULT 0)",
+    f"CREATE TABLE IF NOT EXISTS usage_log(user_id {T_INT}, kind TEXT, amount {T_INT}, ts {T_REAL})",
+    "CREATE INDEX IF NOT EXISTS usage_idx ON usage_log(user_id, kind, ts)",
+    f"CREATE TABLE IF NOT EXISTS orders(id {T_INT} PRIMARY KEY, user_id {T_INT}, plan TEXT, amount {T_INT}, "
+    f"created {T_REAL}, expires {T_REAL}, status TEXT, tx TEXT)",
+    f"CREATE TABLE IF NOT EXISTS used_tx(tx TEXT PRIMARY KEY, order_id {T_INT})",
+):
+    db.execute(_stmt)
+db.execute("DELETE FROM usage_log WHERE ts<?", (time.time() - 31 * 86400,))
+db.commit()
+
+histories = {}   # (uid, "chat") or (uid, "brain", project) -> list of {"role", "content"}
+current = {}     # uid -> (asyncio task, cancel Event) while a request is running
+pending = {}     # uid -> (prompt, search) last request that was stopped or failed (for /continue)
+running = set()  # uids whose worker thread hasn't finished yet (it can outlive /stop briefly)
+checking = set() # uids with a payment verification in progress
+executor = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="ai")
+
+
+def history(key):
+    h = histories.pop(key, [])
+    histories[key] = h                      # most recently used goes last
+    while len(histories) > 2000:            # bound memory with many users
+        histories.pop(next(iter(histories)))
+    return h
+
+
+def start_job(uid, fn, *args):
+    """Runs fn in a worker thread and registers it as the user's current job."""
+    cancel = threading.Event()
+    running.add(uid)
+
+    def work():
+        try:
+            return fn(*args, cancel) if not cancel.is_set() else None
+        finally:
+            running.discard(uid)
+
+    task = asyncio.get_running_loop().run_in_executor(executor, work)
+    current[uid] = (task, cancel)
+    return task, cancel
+
+
+def busy_reason(uid):
+    if uid in current or uid in running:
+        return "⏳ Still working on your last request. /stop cancels it."
+    if len(running) >= WORKERS:
+        return "⏳ The bot is very busy right now. Please try again in a minute."
+    return None
+
+
+def get_state(uid):
+    r = db.fetchone("SELECT mode, project FROM users WHERE chat_id=?", (uid,))
+    return {"mode": "brain" if r and r[0] == "brain" else "chat", "project": r[1] if r else None}
+
+
+def set_state(uid, **kw):
+    with db_lock:
+        for k, v in kw.items():
+            assert k in ("mode", "project")
+            db.execute(f"UPDATE users SET {k}=? WHERE chat_id=?", (v, uid))
+        db.commit()
+
+
+def get_setting(key):
+    r = db.fetchone("SELECT value FROM settings WHERE key=?", (key,))
+    return r[0] if r else None
+
+
+def set_setting(key, value):
+    with db_lock:
+        if value is None:
+            db.execute("DELETE FROM settings WHERE key=?", (key,))
+        elif db.pg:
+            db.execute("INSERT INTO settings(key, value) VALUES(?,?) "
+                       "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
+        else:
+            db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, value))
+        db.commit()
+
+
+def model_order(brain=False):
+    """Models to try, the one picked in the panel first. Brain needs tool calling, which Gemma lacks."""
+    ms = [m for m in MODELS if not (brain and "gemma" in m)]
+    pick = get_setting("model")
+    return [pick] + [m for m in ms if m != pick] if pick in ms else ms
+
+
+# ---------- plans, quotas and USDT (BEP-20) billing ----------
+MB = 1024 * 1024
+DAY = 86400
+PLANS = {
+    "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=150_000, month=300_000, tasks=1, steps=8, task_tokens=80_000,
+                    zip_import=False, images=0, search=False, voice=False),
+    "pro":     dict(name="Pro", price="9.99", projects=20, storage=200 * MB, week=3_000_000, month=10_000_000, tasks=15, steps=12, task_tokens=200_000,
+                    zip_import=True, images=100, search=False, voice=False),
+    "premium": dict(name="Premium", price="19.99", projects=50, storage=500 * MB, week=None, month=22_000_000, tasks=30, steps=16, task_tokens=350_000,
+                    zip_import=True, images=200, search=True, voice=True),
+    "ultra":   dict(name="Ultra", price="49.99", projects=100, storage=1024 * MB, week=None, month=55_000_000, tasks=60, steps=20, task_tokens=600_000,
+                    zip_import=True, images=None, search=True, voice=True),
+}
+# The owner (ADMIN_CHAT_ID) has no limits.
+OWNER_PLAN = dict(name="Owner", price=None, projects=10**9, storage=10**15, week=None, month=None,
+                  tasks=None, steps=None, task_tokens=None,
+                  zip_import=True, images=None, search=True, voice=True)
+PLAN_DAYS = 30
+IMAGE_GEN_DAILY = int(os.environ.get("IMAGE_GEN_DAILY", "100"))   # hard cap on /image, any paid plan
+
+PAY_ADDRESS = os.environ.get("PAY_ADDRESS", "").strip()
+if PAY_ADDRESS and not re.fullmatch(r"0x[0-9a-fA-F]{40}", PAY_ADDRESS):
+    raise SystemExit("PAY_ADDRESS must be a BEP-20 address: 0x followed by 40 hex characters.")
+USDT_CONTRACT = "0x55d398326f99059ff775485246999027b3197955"   # USDT (BSC-USD) on BNB Smart Chain, 18 decimals
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+RPC_URLS = [u.strip() for u in os.environ.get(
+    "BSC_RPC_URLS", "https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,"
+                    "https://bsc-dataseed1.ninicoin.io").split(",") if u.strip()]
+CONFIRMATIONS = 12
+ORDER_TTL = 3600              # an order is valid for 60 minutes
+CLOCK_SKEW = 60               # tolerated difference between server and block time
+SHORTFALL = Decimal("1")      # up to 1 USDT short is accepted, after the owner's check
+MAX_ORDERS_PER_DAY = 5
+UNIT = Decimal("0.0001")      # order amounts are stored as integers of this unit
+WEI = Decimal(10) ** 18
+
+
+def plan_id(uid):
+    r = db.fetchone("SELECT plan, expires FROM accounts WHERE user_id=?", (uid,))
+    return r[0] if r and r[0] in PLANS and r[1] and r[1] > time.time() else "free"
+
+
+def plan_of(uid):
+    return OWNER_PLAN if uid == ADMIN_ID else PLANS[plan_id(uid)]
+
+
+def ensure_account(uid):
+    with db_lock:
+        db.execute("INSERT INTO accounts(user_id) VALUES(?) ON CONFLICT (user_id) DO NOTHING", (uid,))
+        db.execute("INSERT INTO users(chat_id) VALUES(?) ON CONFLICT (chat_id) DO NOTHING", (uid,))
+        db.commit()
+
+
+def is_banned(uid):
+    r = db.fetchone("SELECT banned FROM accounts WHERE user_id=?", (uid,))
+    return bool(r and r[0])
+
+
+def grant_plan(uid, plan, days=PLAN_DAYS):
+    """Same plan: extends the remaining time. Different plan: replaces it, starting now."""
+    ensure_account(uid)
+    with db.transaction():
+        r = db.fetchone("SELECT plan, expires FROM accounts WHERE user_id=?", (uid,))
+        now = time.time()
+        start = r[1] if r[0] == plan and r[1] and r[1] > now else now
+        expires = start + days * DAY
+        db.execute("UPDATE accounts SET plan=?, expires=? WHERE user_id=?", (plan, expires, uid))
+    return expires
+
+
+def add_usage(uid, kind, amount):
+    if amount <= 0:
+        return
+    with db_lock:
+        db.execute("INSERT INTO usage_log(user_id, kind, amount, ts) VALUES(?,?,?,?)",
+                   (uid, kind, int(amount), time.time()))
+        db.commit()
+
+
+def used(uid, kind, seconds):
+    r = db.fetchone("SELECT COALESCE(SUM(amount), 0) FROM usage_log WHERE user_id=? AND kind=? AND ts>?",
+                    (uid, kind, time.time() - seconds))
+    return int(r[0])
+
+
+def token_block(uid):
+    """Why this user can't spend more tokens right now, or None."""
+    p = plan_of(uid)
+    for limit, seconds, label in ((p["week"], 7 * DAY, "weekly"), (p["month"], 30 * DAY, "30-day")):
+        if limit is not None and used(uid, "tokens", seconds) >= limit:
+            return f"You've reached your {label} token limit ({fmt_tokens(limit)}). /plans to upgrade."
+    return None
+
+
+def fmt_tokens(n):
+    return f"{n / 1_000_000:.3g}M" if n >= 1_000_000 else f"{n / 1000:.3g}K" if n >= 1000 else str(n)
+
+
+# --- orders ---
+class PayError(Exception):
+    """args[0] is a message safe to show to the buyer."""
+
+
+def amount_text(units):
+    return f"{Decimal(units) * UNIT:.4f}"
+
+
+def create_order(uid, plan):
+    """One open order per user. The amount is unique among all orders of the last 48 h."""
+    price = PLANS[plan]["price"]
+    if not PAY_ADDRESS or not price:
+        raise PayError("Payments aren't available right now.")
+    now = time.time()
+    with db.transaction():
+        n = db.fetchone("SELECT COUNT(*) FROM orders WHERE user_id=? AND created>?", (uid, now - DAY))[0]
+        if n >= MAX_ORDERS_PER_DAY:
+            raise PayError("Too many orders today. Use your latest one, or try again tomorrow.")
+        taken = {r[0] for r in db.fetchall("SELECT amount FROM orders WHERE created>?", (now - 2 * DAY,))}
+        base = int(Decimal(price) / UNIT)
+        free = [base + k for k in range(1, 1000) if base + k not in taken]
+        if not free:
+            raise PayError("Too many orders are open for this plan. Please try again later.")
+        amount = secrets.choice(free)
+        db.execute("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='pending'", (uid,))
+        oid = db.fetchone("SELECT COALESCE(MAX(id), 0) + 1 FROM orders")[0]
+        db.execute("INSERT INTO orders(id, user_id, plan, amount, created, expires, status) "
+                   "VALUES(?,?,?,?,?,?,'pending')", (oid, uid, plan, amount, now, now + ORDER_TTL))
+    return get_order(oid)
+
+
+def get_order(oid):
+    r = db.fetchone("SELECT id, user_id, plan, amount, created, expires, status, tx FROM orders WHERE id=?",
+                    (oid,))
+    return dict(zip(("id", "user_id", "plan", "amount", "created", "expires", "status", "tx"), r)) if r else None
+
+
+def open_order(uid):
+    r = db.fetchone("SELECT id FROM orders WHERE user_id=? AND status IN ('pending','review') "
+                    "AND created>? ORDER BY id DESC LIMIT 1", (uid, time.time() - DAY))
+    return get_order(r[0]) if r else None
+
+
+# --- on-chain verification ---
+def rpc(url, method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(url, body, {"Content-Type": "application/json", "User-Agent": "bot/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.load(resp)
+    if "error" in data:
+        raise RuntimeError(str(data["error"])[:200])
+    return data.get("result")
+
+
+def fetch_transfer(tx):
+    """-> (usdt_received_by_us, block_time, confirmations). Raises PayError with a buyer-friendly message."""
+    for url in RPC_URLS:
+        try:
+            if int(rpc(url, "eth_chainId", []), 16) != 56:
+                log.error("RPC %s is not BNB Smart Chain", url)
+                continue
+            receipt = rpc(url, "eth_getTransactionReceipt", [tx])
+            if not receipt:
+                continue                       # this node may be behind; ask the next one
+            if receipt.get("status") != "0x1":
+                raise PayError("That transaction failed on-chain, so nothing was received.")
+            total = 0
+            for entry in receipt.get("logs", []):
+                topics = entry.get("topics", [])
+                if (entry.get("address", "").lower() == USDT_CONTRACT and len(topics) == 3
+                        and topics[0].lower() == TRANSFER_TOPIC
+                        and topics[2][-40:].lower() == PAY_ADDRESS[2:].lower()
+                        and not entry.get("removed")):
+                    total += int(entry["data"], 16)
+            if not total:
+                raise PayError("That transaction didn't send USDT (BEP-20) to the payment address.")
+            number = int(receipt["blockNumber"], 16)
+            block = rpc(url, "eth_getBlockByNumber", [receipt["blockNumber"], False])
+            latest = int(rpc(url, "eth_blockNumber", []), 16)
+            return Decimal(total) / WEI, int(block["timestamp"], 16), max(0, latest - number + 1)
+        except PayError:
+            raise
+        except Exception as e:
+            log.warning("RPC %s: %s", url, str(e)[:200])
+    raise PayError("I can't find that transaction yet. Wait a minute, then submit it again.")
+
+
+def verify_payment(oid, uid, tx):
+    """Blocking. Returns ('paid', expires) or ('review', reason). Raises PayError otherwise.
+
+    The address is shared and every transaction is public, so a hash alone proves nothing about who paid.
+    Only the order's exact unique amount, sent while it was valid, is credited automatically. A short
+    (up to 1 USDT) or higher amount goes to the owner, who confirms the sender."""
+    order = get_order(oid)
+    if not order or order["user_id"] != uid:
+        raise PayError("Order not found.")
+    check_open(order)
+    tx = tx.lower()
+    if db.fetchone("SELECT 1 FROM used_tx WHERE tx=?", (tx,)):
+        raise PayError("That transaction ID has already been used.")
+    received, sent_at, confirmations = fetch_transfer(tx)
+    if confirmations < CONFIRMATIONS:
+        raise PayError(f"Found it: {confirmations}/{CONFIRMATIONS} confirmations. Submit it again in a few seconds.")
+    if not order["created"] - CLOCK_SKEW <= sent_at <= order["expires"] + CLOCK_SKEW:
+        raise PayError("That transaction wasn't sent while this order was valid.")
+    expected = Decimal(order["amount"]) * UNIT
+    if received < expected - SHORTFALL:
+        raise PayError(f"Only {received:.4f} USDT arrived; this order needs {expected:.4f}.")
+    with db.transaction():
+        order = get_order(oid)                 # re-read inside the lock
+        check_open(order)
+        if db.fetchone("SELECT 1 FROM used_tx WHERE tx=?", (tx,)):
+            raise PayError("That transaction ID has already been used.")
+        if received != expected:
+            if db.fetchone("SELECT 1 FROM orders WHERE id<>? AND amount=? AND created<=? AND expires>=?",
+                           (oid, int(received / UNIT) if received % UNIT == 0 else -1,
+                            sent_at + CLOCK_SKEW, sent_at - CLOCK_SKEW)):
+                raise PayError("That transaction matches a different order.")
+            db.execute("UPDATE orders SET status='review', tx=? WHERE id=?", (tx, oid))
+            return "review", f"amount differs: received {received:.4f}, expected {expected:.4f}"
+        db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,?)", (tx, oid))
+        db.execute("UPDATE orders SET status='paid', tx=? WHERE id=?", (tx, oid))
+        return "paid", grant_plan(order["user_id"], order["plan"])
+
+
+def check_open(order):
+    """2: an order under review (or decided) takes no new hash, so approval applies to what the owner saw."""
+    problem = {"paid": "This order is already paid.",
+               "review": "This order is already waiting for a manual check.",
+               "rejected": "This order was rejected. See /paysupport."}.get(order["status"])
+    if problem:
+        raise PayError(problem)
+
+
+def approve_order(oid):
+    """Owner's manual approval. Returns (order, expires); raises PayError."""
+    with db.transaction():
+        order = get_order(oid)
+        if not order:
+            raise PayError("No such order.")
+        if order["status"] in ("paid", "rejected"):
+            raise PayError(f"Already {order['status']}.")
+        if order["tx"]:
+            if db.fetchone("SELECT 1 FROM used_tx WHERE tx=?", (order["tx"],)):
+                raise PayError("Its transaction was already credited to another order.")
+            db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,?)", (order["tx"], oid))
+        db.execute("UPDATE orders SET status='paid' WHERE id=?", (oid,))
+        return order, grant_plan(order["user_id"], order["plan"])
+
+
+# ---------- projects (stored in the DB, so they survive redeploys) ----------
+def clean_name(raw):
+    return re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-")[:32]
+
+
+def safe_rel(rel):
+    rel = rel.strip().replace("\\", "/").lstrip("/")
+    if not rel or ":" in rel or ".." in Path(rel).parts:
+        return None
+    return rel
+
+
+def list_projects(uid):
+    return [r[0] for r in db.fetchall("SELECT name FROM projects WHERE chat_id=? ORDER BY name", (uid,))]
+
+
+def create_project(uid, name):
+    """Creates it if the plan allows. Returns None, or the reason it can't."""
+    with db_lock:
+        limit = plan_of(uid)["projects"]
+        if len(list_projects(uid)) >= limit:
+            return f"Your plan allows {limit} projects. Delete one or see /plans."
+        db.execute("INSERT INTO projects(chat_id, name) VALUES(?,?)", (uid, name))
+        db.commit()
+    return None
+
+
+def delete_project(uid, name):
+    with db_lock:
+        for table, col in (("projects", "name"), ("project_files", "project"), ("sites", "project")):
+            db.execute(f"DELETE FROM {table} WHERE chat_id=? AND {col}=?", (uid, name))
+        db.commit()
+
+
+def project_files(uid, name):
+    return db.fetchall("SELECT path, data FROM project_files WHERE chat_id=? AND project=? ORDER BY path",
+                       (uid, name))
+
+
+def project_stats(uid, name):
+    r = db.fetchone("SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM project_files "
+                    "WHERE chat_id=? AND project=?", (uid, name))
+    return int(r[0]), int(r[1])
+
+
+def storage_used(uid):
+    r = db.fetchone("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM project_files WHERE chat_id=?", (uid,))
+    return int(r[0])
+
+
+def write_file(uid, name, path, data: bytes):
+    with db_lock:
+        db.execute("INSERT INTO project_files(chat_id, project, path, data) VALUES(?,?,?,?) "
+                   "ON CONFLICT (chat_id, project, path) DO UPDATE SET data = EXCLUDED.data",
+                   (uid, name, path, data))
+        db.commit()
+
+
+def build_zip(uid, name):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, data in project_files(uid, name):
+            z.writestr(path, bytes(data))
+    buf.seek(0)
+    return buf
+
+
+def import_zip(uid, name, data):
+    """Creates project `name` from a zip, all or nothing. Returns the file count; raises ValueError."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        infos = [i for i in z.infolist() if not i.is_dir()]
+        if len(infos) > MAX_ZIP_FILES:
+            raise ValueError(f"Too many files (max {MAX_ZIP_FILES}).")
+        declared = sum(i.file_size for i in infos)
+        room = min(MAX_PROJECT_BYTES, plan_of(uid)["storage"] - storage_used(uid))
+        if declared > room:
+            raise ValueError(f"Too large once unpacked ({max(room, 0) // MB} MB available).")
+        files = {}
+        for i in infos:
+            if (i.external_attr >> 16) & 0o170000 == 0o120000:   # skip symlinks
+                continue
+            rel = safe_rel(i.filename)
+            if rel is not None and "\x00" not in rel:
+                files[rel] = z.read(i)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error):
+        raise ValueError("That zip is damaged, encrypted or unsupported.")
+    if not files:
+        raise ValueError("The zip had no usable files.")
+    with db.transaction():
+        if storage_used(uid) + sum(map(len, files.values())) > plan_of(uid)["storage"]:
+            raise ValueError("Not enough storage left on your plan.")
+        problem = create_project(uid, name)
+        if problem:
+            raise ValueError(problem)
+        for path, content in files.items():
+            write_file(uid, name, path, content)
+    return len(files)
+
+
+# ---------- Gemini ----------
+def to_gemini(history):
+    role = {"user": "user", "assistant": "model"}
+    return [gt.Content(role=role[m["role"]], parts=[gt.Part(text=m["content"])]) for m in history]
+
+
+_thinking_mode = {}
+
+
+def make_config(model, system, max_tokens, search=False):
+    kw = dict(system_instruction=system, max_output_tokens=max_tokens, temperature=0.6)
+    if search and "gemma" not in model:   # Google Search grounding (live web answers)
+        kw["tools"] = [gt.Tool(google_search=gt.GoogleSearch()), gt.Tool(url_context=gt.UrlContext())]
+    if "gemma" not in model:
+        mode = _thinking_mode.get(model, "level")
+        try:
+            if mode == "level":
+                kw["thinking_config"] = gt.ThinkingConfig(thinking_level="minimal")
+            else:
+                kw["thinking_config"] = gt.ThinkingConfig(thinking_budget=0)
+        except Exception:
+            _thinking_mode[model] = "budget"
+    return gt.GenerateContentConfig(**kw)
+
+
+class RateLimiter:
+    """Caps requests/minute and concurrent in-flight calls."""
+    def __init__(self, rpm, concurrency):
+        self.times = deque()
+        self.lock = threading.Lock()
+        self.sem = threading.Semaphore(concurrency)
+        self.rpm = rpm
+
+    def acquire(self):
+        self.sem.acquire()
+        while True:
+            with self.lock:
+                now = time.time()
+                while self.times and now - self.times[0] > 60:
+                    self.times.popleft()
+                if len(self.times) < self.rpm:
+                    self.times.append(now)
+                    return
+            time.sleep(0.5)
+
+    def release(self):
+        self.sem.release()
+
+
+limiter = RateLimiter(GEMINI_RPM, GEMINI_CONCURRENCY)
+
+
+def tokens_of(response):
+    meta = getattr(response, "usage_metadata", None)
+    return getattr(meta, "total_token_count", None) or 0
+
+
+def ask_gemini(uid, system, history, max_tokens, image, models, on_chunk, audio, search, cancel):
+    """Streams the answer; on_chunk(text_so_far) is called from this worker thread. Returns text or None.
+    Every attempt's tokens are charged to uid, including stopped ones."""
+    contents = to_gemini(history)
+    if image:   # the photo only rides along with this one request
+        contents[-1].parts.append(gt.Part.from_bytes(data=image, mime_type="image/jpeg"))
+    if audio:   # Telegram sends voice notes as OGG/Opus
+        contents[-1].parts.append(gt.Part.from_bytes(data=audio, mime_type="audio/ogg"))
+    if search:  # Gemma can't search, so it must not answer a search request
+        models = [m for m in models if "gemma" not in m]
+    prompt_estimate = (len(system) + sum(len(m["content"]) for m in history)) // 4
+    for model in models:
+        for _ in range(2):
+            if cancel.is_set():
+                return None
+            limiter.acquire()
+            acc, spent, started = "", 0, False
+            try:
+                if cancel.is_set():
+                    return None
+                for ch in client.models.generate_content_stream(
+                        model=model, contents=contents, config=make_config(model, system, max_tokens, search)):
+                    started = True
+                    spent = tokens_of(ch) or spent
+                    if ch.text:
+                        acc += ch.text
+                        on_chunk(acc)
+                    if cancel.is_set():
+                        return None
+                if acc.strip():
+                    return acc.strip()
+                break
+            except Exception as e:
+                msg = str(e)
+                log.warning("[%s] %s", model, msg[:200])
+                if "503" in msg:
+                    time.sleep(1 + random.random())
+                    continue
+                break
+            finally:
+                limiter.release()
+                if started:
+                    add_usage(uid, "tokens", spent or prompt_estimate + len(acc) // 4)
+    return None
+
+
+def gen_image(prompt):
+    """Returns (image_bytes, mime_type) or (None, error_message)."""
+    for i in range(2):
+        limiter.acquire()
+        try:
+            r = client.models.generate_content(
+                model=IMAGE_MODEL, contents=prompt,
+                config=gt.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]))
+            cand = r.candidates[0] if r.candidates else None
+            if not cand or not cand.content or not cand.content.parts:
+                return None, "The model didn't return anything."
+            for part in cand.content.parts:
+                data = getattr(part, "inline_data", None)
+                if data and getattr(data, "data", None):
+                    return data.data, getattr(data, "mime_type", "image/png") or "image/png"
+            text = "".join(p.text for p in cand.content.parts if getattr(p, "text", None))
+            return None, text.strip() or "The model didn't return an image for that prompt."
+        except Exception as e:
+            msg = str(e)
+            log.warning("[%s] %s", IMAGE_MODEL, msg[:200])
+            if "503" in msg and i == 0:
+                time.sleep(2)
+                continue
+            if "404" in msg or "NOT_FOUND" in msg:
+                return None, "Image model not found. Set GEMINI_IMAGE_MODEL to a valid name."
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                return None, "The image quota is used up right now. Try again later."
+            return None, "The image model is busy or unavailable right now."
+        finally:
+            limiter.release()
+    return None, "The image model is busy right now."
+
+
+# ---------- Telegram helpers: safe editing, markdown -> HTML, long replies ----------
+_shown = {}
+
+
+def _remember(msg, text):
+    if len(_shown) > 2000:
+        for k in list(_shown)[:500]:
+            _shown.pop(k, None)
+    _shown[(msg.chat_id, msg.message_id)] = text
+
+
+async def safe_edit(msg, text, markup=None, html_mode=True):
+    key = (msg.chat_id, msg.message_id)
+    text = text[:4096] or "…"
+    if _shown.get(key) == text and markup is None:
+        return True
+    for attempt in range(2):
+        try:
+            await msg.edit_text(text, reply_markup=markup, link_preview_options=NO_PREVIEW,
+                                parse_mode=ParseMode.HTML if html_mode else None)
+            _remember(msg, text)
+            return True
+        except RetryAfter as e:
+            if attempt == 1:
+                return False
+            await asyncio.sleep(min(int(getattr(e, "retry_after", 5)), 10))
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                _remember(msg, text)
+                return True
+            return False
+        except TelegramError:
+            return False
+    return False
+
+
+def md_to_html(text):
+    """Markdown-ish model output -> Telegram HTML. Code blocks become tap-to-copy <pre><code> blocks;
+    an unfinished block (while streaming) is closed automatically."""
+    out = []
+    for part in re.split(r"(```[\w+#.-]*\n.*?(?:```|\Z))", text, flags=re.S):
+        m = re.match(r"```([\w+#.-]*)\n(.*?)(?:```)?\Z", part, re.S) if part.startswith("```") else None
+        if m:
+            lang, code = m.group(1), m.group(2).rstrip("\n")
+            cls = f' class="language-{lang}"' if lang else ""
+            out.append(f"<pre><code{cls}>{_html.escape(code)}</code></pre>")
+        else:
+            s = _html.escape(part)
+            s = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", s)
+            s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+            out.append(s)
+    return "".join(out)
+
+
+def split_md(text, limit=3000):
+    """Split long replies without breaking a code block in half."""
+    chunks, carry, rest = [], "", text
+    while True:
+        room = limit - len(carry) - 4
+        if len(rest) <= room:
+            chunks.append(carry + rest)
+            return chunks
+        cut = rest.rfind("\n", 0, room)
+        if cut < room // 2:
+            cut = room
+        piece, rest = carry + rest[:cut], rest[cut:].lstrip("\n")
+        carry = ""
+        if piece.count("```") % 2:
+            lang = re.findall(r"```([\w+#.-]*)", piece)[-1]
+            piece += "\n```"
+            carry = f"```{lang}\n"
+        chunks.append(piece)
+
+
+async def deliver(sent, update, out):
+    """Replace the streaming placeholder with the final formatted answer."""
+    chunks = split_md(out)
+    first = chunks[0]
+    if not (await safe_edit(sent, md_to_html(first)) or await safe_edit(sent, first, html_mode=False)):
+        await update.message.reply_text(first)
+    for c in chunks[1:]:
+        try:
+            await update.message.reply_text(md_to_html(c), parse_mode=ParseMode.HTML,
+                                            link_preview_options=NO_PREVIEW)
+        except BadRequest:
+            await update.message.reply_text(c)
+
+
+async def send_long(update, text):
+    for i in range(0, len(text), 4000):
+        await update.message.reply_text(text[i:i + 4000], link_preview_options=NO_PREVIEW)
+
+
+# ---------- Agent: a tool-using agent that builds projects and publishes static websites ----------
+BRAIN_MAX_STEPS = int(os.environ.get("BRAIN_MAX_STEPS", "20"))       # model calls per task
+BRAIN_MAX_OUTPUT = int(os.environ.get("BRAIN_MAX_OUTPUT", "16000"))  # max tokens per model call
+BRAIN_THINKING = os.environ.get("BRAIN_THINKING", "low")
+BRAIN_MAX_FILES = 200
+BRAIN_READ_CHARS = 40_000
+
+# What the web server may SERVE. Everything else, and every dotfile, is never served (so a project's
+# .env or source code can't leak just because the site is published).
+SITE_TYPES = {
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8", ".json": "application/json",
+    ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+    ".xml": "application/xml", ".csv": "text/csv; charset=utf-8",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+    ".webp": "image/webp", ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2",
+}
+
+BRAIN_RULES = """You are the Agent: an agent that builds software projects and websites for the user.
+You change the project ONLY through your tools.
+Rules:
+- Never paste code in your reply. Create files with write_file (always the COMPLETE file) and make small changes with replace_in_file.
+- If the project already has files, call list_files and read what you need before changing anything, and keep the existing style unless asked otherwise.
+- For websites: plain HTML, CSS and vanilla JavaScript, no build step, entry point index.html in the project root, relative links (css/style.css). Libraries are fine from a public CDN (cdnjs, jsdelivr, unpkg, Google Fonts). Make it look professional: responsive and mobile-first, semantic HTML, good typography and spacing, one consistent palette, accessible contrast, real-sounding copy instead of lorem ipsum, inline SVG or CSS gradients instead of images you cannot create.
+- When a website is ready, call publish_site once. The link is shown to the user automatically, so do not print the URL. Later edits go live immediately.
+- You can only write text files and cannot run code. If something needs a server, a database or running programs, write the files anyway and say clearly what the user must run themselves.
+- Never build pages that impersonate a real company, bank, wallet, government or person, or that collect passwords, card numbers, seed phrases or private keys. Refuse scams, malware and illegal content.
+- Finish with a short summary (2-4 sentences) of what you did, in the user's language, and suggest one concrete next step."""
+
+_SLUG_CHARS = string.ascii_lowercase + string.digits
+
+
+def site_base():
+    """Public address of this bot's web server. Set PUBLIC_URL; on Railway the generated domain is used."""
+    base = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+    if not base and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
+        base = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"].strip()
+    return base.rstrip("/")
+
+
+def site_slug(uid, project, create=False):
+    """The link id of a project's site (one stable link per project), or None."""
+    r = db.fetchone("SELECT slug FROM sites WHERE chat_id=? AND project=?", (uid, project))
+    if r or not create:
+        return r[0] if r else None
+    for _ in range(5):
+        slug = "".join(secrets.choice(_SLUG_CHARS) for _ in range(10))
+        try:
+            with db_lock:
+                db.execute("INSERT INTO sites(slug, chat_id, project, ts) VALUES(?,?,?,?)",
+                           (slug, uid, project, time.time()))
+                db.commit()
+            return slug
+        except Exception:   # unique index: it was created meanwhile, or a slug clash
+            r = db.fetchone("SELECT slug FROM sites WHERE chat_id=? AND project=?", (uid, project))
+            if r:
+                return r[0]
+    return None
+
+
+def unpublish(uid, slug=None, project=None):
+    """Takes one of THIS user's sites offline, by link id or project. Returns how many were removed."""
+    column, value = ("slug", slug) if slug else ("project", project)
+    with db_lock:
+        cur = db.execute(f"DELETE FROM sites WHERE chat_id=? AND {column}=?", (uid, value))
+        db.commit()
+        return cur.rowcount or 0
+
+
+def unpublish_any(slug):
+    """Owner moderation."""
+    with db_lock:
+        cur = db.execute("DELETE FROM sites WHERE slug=?", (slug,))
+        db.commit()
+        return cur.rowcount or 0
+
+
+def project_tree(uid, project):
+    rows = db.fetchall("SELECT path, LENGTH(data) FROM project_files WHERE chat_id=? AND project=? "
+                       "ORDER BY path", (uid, project))
+    if not rows:
+        return "(the project is empty)"
+    return "\n".join(f"{p} ({int(n)} bytes)" for p, n in rows[:300])
+
+
+class BrainTools:
+    """The agent's hands on ONE project. Runs in a worker thread; every method returns a dict
+    ({"result": ...} or {"error": ...}) that goes back to the model."""
+
+    NAMES = ("list_files", "read_file", "write_file", "replace_in_file", "delete_file", "publish_site")
+
+    def __init__(self, uid, project):
+        self.uid = uid
+        self.project = project
+        self.on_new_site = None     # called with the link id when a site is first created
+        self.changed = []       # files written / edited / deleted during this task
+        self.site_url = None    # set once publish_site succeeds
+
+    def _touch(self, path):
+        if path not in self.changed:
+            self.changed.append(path)
+
+    def _row(self, path):
+        r = db.fetchone("SELECT data FROM project_files WHERE chat_id=? AND project=? AND path=?",
+                        (self.uid, self.project, path))
+        return None if r is None else bytes(r[0])
+
+    def _fits(self, path, new_len):
+        """Error text if saving new_len bytes at path would break a size limit, else None."""
+        old = self._row(path)
+        old_len = len(old) if old else 0
+        if new_len > MAX_FILE:
+            return f"File too large ({new_len} bytes, max {MAX_FILE}). Split it into several files."
+        files, size = project_stats(self.uid, self.project)
+        if old is None and files >= BRAIN_MAX_FILES:
+            return f"The project already has {BRAIN_MAX_FILES} files, which is the maximum."
+        if new_len > old_len:
+            if size - old_len + new_len > MAX_PROJECT_BYTES:
+                return f"The project would exceed {MAX_PROJECT_MB} MB."
+            if storage_used(self.uid) - old_len + new_len > plan_of(self.uid)["storage"]:
+                return "The user's plan storage is full. Tell them to delete projects or see /plans."
+        return None
+
+    def _save(self, path, data):
+        """Size check and write in one step; returns an error text or None."""
+        with db_lock:
+            if self.project not in list_projects(self.uid):
+                return "This project was deleted."
+            problem = self._fits(path, len(data))
+            if not problem:
+                write_file(self.uid, self.project, path, data)
+        return problem
+
+    def run(self, name, args):
+        if name not in self.NAMES:
+            return {"error": f"Unknown tool: {name}"}
+        try:
+            return getattr(self, "t_" + name)(args if isinstance(args, dict) else {})
+        except Exception as e:
+            log.exception("brain tool %s failed", name)
+            return {"error": f"Tool failed: {type(e).__name__}"}
+
+    def t_list_files(self, a):
+        return {"result": project_tree(self.uid, self.project)}
+
+    def t_read_file(self, a):
+        path = safe_rel(str(a.get("path", "")))
+        if not path:
+            return {"error": "Invalid path."}
+        data = self._row(path)
+        if data is None:
+            return {"error": f"{path} does not exist. Call list_files."}
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"error": f"{path} is a binary file and can't be read."}
+        if len(text) > BRAIN_READ_CHARS:
+            return {"result": text[:BRAIN_READ_CHARS] + f"\n[... cut off: the file has {len(text)} characters]"}
+        return {"result": text}
+
+    def t_write_file(self, a):
+        path, content = safe_rel(str(a.get("path", ""))), a.get("content")
+        if not path or content is None:
+            return {"error": "write_file needs a valid relative path and the full content."}
+        text = str(content)
+        if not path.endswith(".md"):   # models sometimes wrap file content in a markdown fence
+            text = re.sub(r"^```[\w+-]*\n|\n```\s*$", "", text)
+        data = text.encode("utf-8")
+        problem = self._save(path, data)
+        if problem:
+            return {"error": problem}
+        self._touch(path)
+        return {"result": f"Saved {path} ({len(data)} bytes)."}
+
+    def t_replace_in_file(self, a):
+        path = safe_rel(str(a.get("path", "")))
+        old_text, new_text = str(a.get("old_text", "")), str(a.get("new_text", ""))
+        if not path or not old_text:
+            return {"error": "replace_in_file needs a valid path and a non-empty old_text."}
+        data = self._row(path)
+        if data is None:
+            return {"error": f"{path} does not exist. Call list_files."}
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"error": f"{path} is a binary file."}
+        n = text.count(old_text)
+        if n == 0:
+            return {"error": "old_text was not found. Call read_file and copy the text exactly."}
+        if n > 1:
+            return {"error": f"old_text matches {n} places. Include more surrounding lines so it matches once."}
+        new = text.replace(old_text, new_text, 1).encode("utf-8")
+        problem = self._save(path, new)
+        if problem:
+            return {"error": problem}
+        self._touch(path)
+        return {"result": f"Edited {path}."}
+
+    def t_delete_file(self, a):
+        path = safe_rel(str(a.get("path", "")))
+        if not path or self._row(path) is None:
+            return {"error": "No such file."}
+        with db_lock:
+            db.execute("DELETE FROM project_files WHERE chat_id=? AND project=? AND path=?",
+                       (self.uid, self.project, path))
+            db.commit()
+        self._touch(path)
+        return {"result": f"Deleted {path}."}
+
+    def t_publish_site(self, a):
+        base = site_base()
+        if not base:
+            return {"error": "Publishing isn't configured (set PUBLIC_URL on the server). "
+                             "The files are saved; tell the user they can download them as a ZIP."}
+        if self._row("index.html") is None:
+            return {"error": "There is no index.html yet. Create it first."}
+        if self.project not in list_projects(self.uid) or is_banned(self.uid):
+            return {"error": "Publishing isn't allowed."}
+        is_new = not site_slug(self.uid, self.project)
+        slug = site_slug(self.uid, self.project, create=True)
+        if slug and is_new and self.on_new_site:
+            self.on_new_site(slug)
+        if not slug:
+            return {"error": "Couldn't create the link. Try again."}
+        self.site_url = f"{base}/s/{slug}/"
+        return {"result": f"The site is live at {self.site_url} and always shows the latest files."}
+
+
+_brain_tool = None
+
+
+def brain_tool():
+    """Function declarations the model sees. Built on first use so an SDK quirk can't stop the bot booting."""
+    global _brain_tool
+    if _brain_tool is None:
+        S, T = gt.Schema, gt.Type
+
+        def obj(props, required):
+            return S(type=T.OBJECT, properties=props, required=required)
+
+        def s(desc):
+            return S(type=T.STRING, description=desc)
+
+        path = s("Relative file path inside the project, e.g. index.html or css/style.css")
+        _brain_tool = gt.Tool(function_declarations=[
+            gt.FunctionDeclaration(name="list_files", description="List every file in the project with its size."),
+            gt.FunctionDeclaration(name="read_file", description="Read a text file from the project.",
+                                   parameters=obj({"path": path}, ["path"])),
+            gt.FunctionDeclaration(
+                name="write_file",
+                description="Create a file or completely replace it with the full content given.",
+                parameters=obj({"path": path, "content": s("The COMPLETE file content.")}, ["path", "content"])),
+            gt.FunctionDeclaration(
+                name="replace_in_file",
+                description="Make a small edit: replace one exact piece of text in a file. old_text must match exactly once.",
+                parameters=obj({"path": path, "old_text": s("Exact existing text to replace."),
+                                "new_text": s("The replacement text.")}, ["path", "old_text", "new_text"])),
+            gt.FunctionDeclaration(name="delete_file", description="Delete a file from the project.",
+                                   parameters=obj({"path": path}, ["path"])),
+            gt.FunctionDeclaration(
+                name="publish_site",
+                description="Publish the project as a website (needs index.html) and get its public link. "
+                            "Safe to call again; the link never changes."),
+        ])
+    return _brain_tool
+
+
+def brain_config(model, system):
+    """make_config() plus the tools, agent-level thinking and a hard HTTP timeout."""
+    cfg = make_config(model, system, BRAIN_MAX_OUTPUT)
+    cfg.tools = [brain_tool()]
+    try:
+        cfg.automatic_function_calling = gt.AutomaticFunctionCallingConfig(disable=True)
+    except Exception:
+        pass
+    try:   # make_config used "minimal" thinking; agent work does better with a little more
+        if getattr(cfg.thinking_config, "thinking_level", None) is not None:
+            cfg.thinking_config = gt.ThinkingConfig(thinking_level=BRAIN_THINKING)
+    except Exception:
+        pass
+    try:   # a hung request must not pin a worker thread forever
+        cfg.http_options = gt.HttpOptions(timeout=150_000)
+    except Exception:
+        pass
+    return cfg
+
+
+class BrainError(Exception):
+    """args[0] is 'cancelled' (/stop) or 'busy' (the AI kept failing)."""
+
+
+_TRANSIENT = ("503", "unavailable", "429", "resource_exhausted", "deadline", "timed out", "timeout",
+              "internal", "overloaded")
+
+
+def _brain_call(models, chosen, system, contents, cancel):
+    """One model call with retries -> (model_used, response). Once a model has answered, the task sticks
+    to it (its thought signatures live in `contents`), so only the first call may fall back."""
+    for model in ([chosen] if chosen else models):
+        for attempt in range(3):
+            if cancel.is_set():
+                raise BrainError("cancelled")
+            limiter.acquire()
+            try:
+                r = client.models.generate_content(model=model, contents=contents,
+                                                   config=brain_config(model, system))
+                return model, r
+            except Exception as e:
+                msg = str(e)
+                log.warning("[brain %s] %s", model, msg[:200])
+                transient = any(x in msg.lower() for x in _TRANSIENT)
+            finally:
+                limiter.release()
+            if not transient:
+                break           # a bad request won't get better by retrying; try the next model
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1) + random.random())
+    raise BrainError("busy")
+
+
+def _tool_label(name, args, res):
+    icon = {"write_file": "📄", "replace_in_file": "✏️", "delete_file": "🗑", "read_file": "👀",
+            "list_files": "📂", "publish_site": "🌐"}.get(name, "🔧")
+    path = str(args.get("path", ""))[:60]
+    label = f"{icon} {path}" if path else f"{icon} {name.replace('_', ' ')}"
+    return f"⚠️ {label}: {str(res['error'])[:70]}" if "error" in res else label
+
+
+def brain_loop(tools, system, contents, status, models, cancel):
+    """Worker thread: model <-> tools until the model answers in plain text. Appends to `contents`.
+    `status` is {"step": int, "lines": [str]}, read by the Telegram side for live progress.
+    Returns {"text", "steps", "limit" (hit BRAIN_MAX_STEPS), "error" (None | 'cancelled' | 'busy' | 'empty' | 'quota')}."""
+    out = {"text": "", "steps": 0, "limit": False, "error": None}
+    chosen, empty, spent = None, 0, 0
+    plan = plan_of(tools.uid)
+    status["max"] = plan["steps"] or BRAIN_MAX_STEPS
+    for step in range(1, status["max"] + 1):
+        if cancel.is_set():
+            out["error"] = "cancelled"
+            return out
+        if token_block(tools.uid):
+            out["error"] = "quota"
+            return out
+        if plan["task_tokens"] and spent >= plan["task_tokens"]:
+            break                                  # per-task budget used up: keep the work
+        status["step"] = step
+        try:
+            chosen, r = _brain_call(models, chosen, system, contents, cancel)
+        except BrainError as e:
+            out["error"] = str(e)
+            return out
+        add_usage(tools.uid, "tokens", tokens_of(r))
+        spent += tokens_of(r)
+        if not out["steps"]:                       # counted here so /stop can't dodge it
+            add_usage(tools.uid, "agent", 1)
+        out["steps"] = step
+        cand = r.candidates[0] if getattr(r, "candidates", None) else None
+        parts = list(cand.content.parts or []) if cand and cand.content else []
+        calls = [p.function_call for p in parts if getattr(p, "function_call", None)]
+        text = "".join(p.text for p in parts
+                       if getattr(p, "text", None) and not getattr(p, "thought", False)).strip()
+        if not calls:
+            if text:                       # plain answer, no more tools: done
+                out["text"] = text
+                return out
+            empty += 1
+            if empty >= 2:
+                out["error"] = "empty"
+                return out
+            continue                       # nothing came back; ask once more
+        contents.append(cand.content)      # keep the model turn exactly as returned (thought signatures)
+        replies = []
+        for fc in calls:
+            if cancel.is_set():
+                out["error"] = "cancelled"
+                return out
+            args = dict(fc.args or {})
+            res = tools.run(fc.name, args)
+            status["lines"].append(_tool_label(fc.name, args, res))
+            replies.append(gt.Part.from_function_response(name=fc.name, response=res))
+        contents.append(gt.Content(role="user", parts=replies))
+    out["limit"] = True
+    return out
+
+
+# ---------- running requests (chat and Agent) ----------
+def hist_key(uid):
+    st = get_state(uid)
+    return (uid, "brain", st["project"]) if st["mode"] == "brain" else (uid, "chat")
+
+
+def access_block(uid, image, audio, search):
+    """Why this request isn't allowed on the user's plan, or None."""
+    p = plan_of(uid)
+    if search and not p["search"]:
+        return "🔒 Live web search is on Premium and Ultra. /plans"
+    if audio and not p["voice"]:
+        return "🔒 Voice notes are on Premium and Ultra. /plans"
+    if image and p["images"] == 0:
+        return "🔒 Image upload is on paid plans. /plans"
+    if image and p["images"] is not None and used(uid, "image", DAY) >= p["images"]:
+        return f"You've used all {p['images']} images for the last 24 hours."
+    return token_block(uid)
+
+
+async def handle_prompt(update, context, prompt, image=None, audio=None, search=False):
+    """Routes a request to Agent or Chat; any unexpected error still gets a reply instead of silence."""
+    uid = update.effective_user.id
+    try:
+        problem = busy_reason(uid) or access_block(uid, image, audio, search)
+        if problem:
+            await update.message.reply_text(problem)
+        elif get_state(uid)["mode"] == "brain" and not search:
+            await run_brain(update, context, prompt, image, audio)
+        else:
+            await run_chat(update, context, prompt, image, audio, search)
+    except Exception:
+        log.exception("request failed")
+        try:
+            await update.message.reply_text("⚠️ Something went wrong. Please try again.")
+        except TelegramError:
+            pass
+
+
+async def placeholder(update, uid, text):
+    """Sends the progress message of a just-started job; if that fails, the job is cancelled."""
+    try:
+        return await update.message.reply_text(text)
+    except BaseException:
+        stop_current(uid)
+        current.pop(uid, None)
+        raise
+
+
+async def run_chat(update, context, prompt, image=None, audio=None, search=False):
+    uid = update.effective_user.id
+    hist = history((uid, "chat"))
+    hist.append({"role": "user", "content": ("[Photo attached] " if image else "[Voice note] " if audio else "") + prompt})
+    del hist[:-HISTORY]
+    box = {"text": ""}
+
+    def on_chunk(t):
+        box["text"] = t
+
+    if image:
+        add_usage(uid, "image", 1)
+    task, cancel = start_job(uid, ask_gemini, uid, BASE_PROMPT + FORMAT_RULE, list(hist), CHAT_TOKENS, image,
+                             model_order(), on_chunk, audio, search)
+    sent = await placeholder(update, uid, f"{SPARKLE[0]} Thinking")
+
+    async def animate():
+        tick = 0
+        while True:
+            await asyncio.sleep(1.0)   # Telegram allows roughly one edit per second per chat
+            tick += 1
+            if tick % 4 == 1:
+                try:
+                    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+                except TelegramError:
+                    pass
+            star, cur = SPARKLE[tick % len(SPARKLE)], box["text"]
+            if cur:
+                view = cur if len(cur) <= 3500 else "…" + cur[-3500:]
+                await safe_edit(sent, md_to_html(f"{view} {star}"))
+            else:
+                await safe_edit(sent, f"{star} Thinking" + "." * (tick % 4), html_mode=False)
+
+    anim = asyncio.create_task(animate())
+    try:
+        text = await task
+    except asyncio.CancelledError:
+        hist.pop()
+        pending[uid] = (prompt, search)
+        await safe_edit(sent, "🛑 Stopped. /continue resumes.", html_mode=False)
+        return
+    finally:
+        anim.cancel()
+        current.pop(uid, None)
+    if text is None:
+        hist.pop()
+        pending[uid] = (prompt, search)
+        await safe_edit(sent, "⚠️ The AI is busy or out of quota. Try /continue in a minute.", html_mode=False)
+        return
+    pending.pop(uid, None)
+    hist.append({"role": "assistant", "content": text})
+    await deliver(sent, update, text)
+
+
+def ensure_brain_project(uid):
+    """(project, None): the active one or a fresh site-N. (None, reason) if the plan has no room."""
+    name = get_state(uid)["project"]
+    if not name:
+        existing, n = list_projects(uid), 1
+        while f"site-{n}" in existing:
+            n += 1
+        name = f"site-{n}"
+        problem = create_project(uid, name)
+        if problem:
+            return None, problem
+        set_state(uid, project=name)
+    return name, None
+
+
+async def run_brain(update, context, prompt, image=None, audio=None):
+    uid = update.effective_user.id
+    project = get_state(uid)["project"]
+    if not project:
+        await update.message.reply_text("🤖 Agent needs a project. Open /start and tap 🤖 Agent, or send /new name.")
+        return
+    models = model_order(brain=True)
+    if not models:
+        await update.message.reply_text("🤖 No model with tool support is configured (GEMINI_MODELS has only Gemma).")
+        return
+    tasks = plan_of(uid)["tasks"]
+    if tasks is not None and used(uid, "agent", DAY) >= tasks:
+        await update.message.reply_text(f"You've used your {tasks} Agent task(s) for the last 24 hours. "
+                                        "Chat still works (/chat), or see /plans.")
+        return
+    hist = history((uid, "brain", project))
+    hist.append({"role": "user", "content": ("[Photo attached] " if image else "[Voice note] " if audio else "") + prompt})
+    del hist[:-HISTORY]
+    system = (f"{BASE_PROMPT}\n\n{BRAIN_RULES}\n\nProject '{project}' files at the start of this task:\n"
+              f"{project_tree(uid, project)}")
+    contents = to_gemini(list(hist))
+    if image:
+        contents[-1].parts.append(gt.Part.from_bytes(data=image, mime_type="image/jpeg"))
+        add_usage(uid, "image", 1)
+    if audio:
+        contents[-1].parts.append(gt.Part.from_bytes(data=audio, mime_type="audio/ogg"))
+    tools, status = BrainTools(uid, project), {"step": 0, "lines": []}
+    loop = asyncio.get_running_loop()
+
+    def announce(slug):     # public hosting: the owner sees every new site and can remove it
+        if uid != ADMIN_ID:
+            asyncio.run_coroutine_threadsafe(notify_owner(
+                context, f"🌐 New site by <code>{uid}</code>: {site_base()}/s/{slug}/",
+                Markup([[Btn("🗑 Take down", callback_data=f"adm:site:{slug}")]])), loop)
+
+    tools.on_new_site = announce
+    task, cancel = start_job(uid, brain_loop, tools, system, contents, status, models)
+    sent = await placeholder(update, uid, f"{SPARKLE[0]} Working")
+
+    async def animate():
+        tick = 0
+        while True:
+            await asyncio.sleep(1.5)
+            tick += 1
+            if tick % 3 == 1:
+                try:
+                    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+                except TelegramError:
+                    pass
+            head = f"{SPARKLE[tick % len(SPARKLE)]} Working · step {status['step']}/{status.get('max', '?')}"
+            lines = status["lines"][-10:]
+            await safe_edit(sent, head + ("\n" + "\n".join(lines) if lines else ""), html_mode=False)
+
+    anim = asyncio.create_task(animate())
+    try:
+        result = await task
+    except asyncio.CancelledError:      # /stop
+        hist.pop()
+        pending[uid] = (prompt, False)
+        await safe_edit(sent, "🛑 Stopped. Files saved so far are kept. /continue resumes.", html_mode=False)
+        return
+    finally:
+        anim.cancel()
+        current.pop(uid, None)
+
+    changed, err = tools.changed, result["error"] if result else "cancelled"
+    if err:
+        hist.pop()
+        pending[uid] = (prompt, False)
+        why = {"busy": "The AI is busy or out of quota.", "empty": "The AI returned an empty answer.",
+               "cancelled": "Stopped.", "quota": token_block(uid) or "Token limit reached."
+               }.get(err, "Something went wrong.")
+        saved = f" {len(changed)} file(s) were already saved." if changed else ""
+        retry = "" if err == "quota" else " Try /continue in a minute."
+        await safe_edit(sent, f"⚠️ {why}{saved}{retry}", html_mode=False)
+        return
+    text = result["text"]
+    if result["limit"]:     # step cap reached: keep the work, let the user continue
+        text = "I reached the limit for one task. Everything so far is saved. Send /continue to carry on (it counts as a new task)."
+        pending[uid] = ("Continue the previous task where you left off and finish it.", False)
+    else:
+        pending.pop(uid, None)
+    hist.append({"role": "assistant",
+                 "content": text + (f"\n[Files changed: {', '.join(changed[:20])}]" if changed else "")})
+    note = f"\n\n📝 {len(changed)} file(s) saved. /zip downloads the project." if changed else ""
+    await deliver(sent, update, (text + note).strip())
+    if tools.site_url:
+        try:
+            await update.message.reply_text(
+                "🌐 Your site is live:\n" + tools.site_url,
+                reply_markup=Markup([[Btn("🌐 Open site", url=tools.site_url)]]), link_preview_options=NO_PREVIEW)
+        except TelegramError:
+            pass
+
+
+# ---------- subscriptions UI ----------
+def esc(x):
+    return _html.escape(str(x))
+
+
+def date_str(ts):
+    return time.strftime("%d %b %Y %H:%M UTC", time.gmtime(ts))
+
+
+def plan_lines(pid):
+    p = PLANS[pid]
+    gb = f"{p['storage'] // MB} MB"
+    week = f"{fmt_tokens(p['week'])} tokens / rolling week" if p["week"] else "No weekly token limit"
+    lines = [f"{p['projects']} projects · {gb} total storage", "Chat + Agent modes · ZIP downloads",
+             f"{week} · {fmt_tokens(p['month'])} / rolling 30 days",
+             f"Agent: {p['tasks']} task{'s' if p['tasks'] > 1 else ''} / day · up to {p['steps']} steps and "
+             f"{fmt_tokens(p['task_tokens'])} tokens each"]
+    if pid == "free":
+        lines += ["Image upload: paid plans only", "Web search & voice notes: Premium &amp; up"]
+    elif pid == "ultra":
+        lines += ["Upload &amp; import .zip projects (up to 20 MB)", "Everything in Premium",
+                  "Unlimited image uploads", "The largest allowance, for the heaviest building"]
+    else:
+        lines += ["Upload &amp; import .zip projects (up to 20 MB)", f"{p['images']} image uploads / day"]
+        if pid == "premium":
+            lines += ["Live web search &amp; fetch", "Voice-note transcription"]
+    return "\n".join(lines)
+
+
+def view_plans(uid):
+    mine = plan_id(uid)
+    blocks = []
+    for pid, p in PLANS.items():
+        price = f"${p['price']} / {PLAN_DAYS} days" if p["price"] else "Free"
+        tag = " · <i>current</i>" if pid == mine and uid != ADMIN_ID else ""
+        blocks.append(f"<b>{p['name']}</b> — {price}{tag}\n{plan_lines(pid)}")
+    text = ("💎 <b>Subscriptions</b>\nChoose the space that fits your projects.\n\n" + "\n\n".join(blocks)
+            + f"\n\nPaid plans expire after {PLAN_DAYS} days unless renewed. "
+              "Existing projects are never deleted on expiry.\n"
+              "Pay in USDT (BEP-20). Exact amounts are credited automatically.")
+    rows = []
+    if uid != ADMIN_ID:
+        for pid, p in PLANS.items():
+            if p["price"]:
+                verb = "Renew" if pid == mine else "Get"
+                rows.append([Btn(f"{verb} {p['name']} · ${p['price']}", callback_data=f"buy:{pid}")])
+    rows.append([Btn("📊 My usage", callback_data="usage"), Btn("⬅️ Back", callback_data="panel")])
+    return text, Markup(rows)
+
+
+def view_usage(uid):
+    p = plan_of(uid)
+    r = db.fetchone("SELECT expires FROM accounts WHERE user_id=?", (uid,))
+    def cap(n):
+        return fmt_tokens(n) if n is not None else "no limit"
+    lines = [f"📊 <b>Usage · {p['name']}</b>"]
+    if uid != ADMIN_ID and plan_id(uid) != "free":
+        lines.append(f"Expires: {date_str(r[0])}")
+    lines += [f"Tokens, 7 days: {fmt_tokens(used(uid, 'tokens', 7 * DAY))} of {cap(p['week'])}",
+              f"Tokens, 30 days: {fmt_tokens(used(uid, 'tokens', 30 * DAY))} of {cap(p['month'])}"]
+    if uid != ADMIN_ID:
+        lines += [f"Agent tasks, 24 h: {used(uid, 'agent', DAY)} of {p['tasks']}",
+                  f"Projects: {len(list_projects(uid))} of {p['projects']}",
+                  f"Storage: {storage_used(uid) / MB:.1f} of {p['storage'] // MB} MB"]
+        if p["images"] != 0:
+            total = p["images"] if p["images"] is not None else "no limit"
+            lines.append(f"Image uploads and pictures, 24 h: {used(uid, 'image', DAY)} of {total}")
+    return "\n".join(lines), Markup([[Btn("💎 Subscriptions", callback_data="plans")],
+                                     [Btn("⬅️ Back", callback_data="panel")]])
+
+
+def view_order(order, replaces=None):
+    left = max(0, int((order["expires"] - time.time()) // 60 + 1))
+    support = f"{esc(SUPPORT)} " if SUPPORT else "the bot owner "
+    warn = (f"\n⚠️ This replaces your {replaces} plan; its remaining time is not carried over.\n"
+            if replaces else "")
+    text = (f"🟢 <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} — USDT (BEP-20)</b>\n"
+            f"Order #{order['id']}\n{warn}\n"
+            f"Send exactly this amount:\n<code>{amount_text(order['amount'])}</code> USDT\n\n"
+            f"To this address, on BNB Smart Chain (BEP-20):\n<code>{PAY_ADDRESS}</code>\n\n"
+            "USDT on BEP-20 only. Another network or another token cannot be credited.\n"
+            f"Credited after {CONFIRMATIONS} confirmations, usually under a minute.\n\n"
+            "Once you have sent it, tap “Submit transaction ID” and paste your transaction hash — that is "
+            "how a USDT payment is verified. The exact amount is credited automatically. If a "
+            "withdrawal fee leaves it up to <code>1</code> USDT short, it can still be credited after a "
+            "manual check.\n\n"
+            f"This request is valid for {left} more minutes. Submit your transaction ID once you have sent it.\n\n"
+            f"Paid but not credited? Send {support}your order number #{order['id']} and your transaction ID, "
+            "and it'll be verified by hand.")
+    return text, Markup([[Btn("✅ Submit transaction ID", callback_data=f"pay:tx:{order['id']}")],
+                         [Btn("⬅️ Plans", callback_data="plans")]])
+
+
+async def notify_owner(context, text, markup=None):
+    try:
+        await context.bot.send_message(ADMIN_ID, text, reply_markup=markup, parse_mode=ParseMode.HTML,
+                                       link_preview_options=NO_PREVIEW)
+    except TelegramError as e:
+        log.warning("couldn't notify the owner: %s", e)
+
+
+async def submit_tx(update, context, oid, text):
+    uid = update.effective_user.id
+    m = re.search(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])", text)
+    if not m:
+        await update.message.reply_text("That doesn't look like a transaction hash (0x followed by 64 "
+                                        "characters). Tap “Submit transaction ID” to try again.")
+        return
+    if uid in checking:
+        await update.message.reply_text("Still checking your last submission.")
+        return
+    checking.add(uid)
+    again = Markup([[Btn("🔁 Submit again", callback_data=f"pay:tx:{oid}")]])
+    try:
+        sent = await update.message.reply_text("🔎 Checking the blockchain…")
+        for attempt in range(6):
+            try:
+                state, info = await asyncio.to_thread(verify_payment, oid, uid, m.group(0))
+                break
+            except PayError as e:
+                msg = str(e)
+                if attempt < 5 and "confirmations" in msg:
+                    await safe_edit(sent, f"⏳ {msg}", html_mode=False)
+                    await asyncio.sleep(10)
+                    continue
+                await safe_edit(sent, f"⚠️ {msg}", markup=again, html_mode=False)
+                return
+        order = get_order(oid)
+        if state == "paid":
+            await safe_edit(sent, f"✅ Payment received. {PLANS[order['plan']]['name']} is active until "
+                                  f"{date_str(info)}.", html_mode=False)
+            await notify_owner(context, f"💰 Order #{oid} paid: {order['plan']} · user <code>{uid}</code> · "
+                                        f"<code>{order['tx']}</code>")
+        else:
+            await safe_edit(sent, f"🕵️ Order #{oid} needs a manual check. The owner has been notified.",
+                            html_mode=False)
+            await notify_owner(
+                context, f"🕵️ <b>Check order #{oid}</b> ({order['plan']}, user <code>{uid}</code>)\n{esc(info)}\n"
+                         f"https://bscscan.com/tx/{order['tx']}\nConfirm the sender before approving.",
+                Markup([[Btn("✅ Approve", callback_data=f"adm:ok:{oid}"),
+                         Btn("❌ Reject", callback_data=f"adm:no:{oid}")]]))
+    finally:
+        checking.discard(uid)
+
+
+# ---------- owner commands ----------
+def owner_only(fn):
+    async def wrapped(update, context):
+        if update.effective_user.id == ADMIN_ID:
+            await fn(update, context)
+    return wrapped
+
+
+@owner_only
+async def cmd_stats(update, context):
+    now = time.time()
+    users = db.fetchone("SELECT COUNT(*) FROM accounts")[0]
+    paid = db.fetchone("SELECT COUNT(*) FROM accounts WHERE expires>?", (now,))[0]
+    tokens = db.fetchone("SELECT COALESCE(SUM(amount),0) FROM usage_log WHERE kind='tokens' AND ts>?",
+                         (now - DAY,))[0]
+    review = db.fetchall("SELECT id FROM orders WHERE status='review' ORDER BY id")
+    await update.message.reply_text(
+        f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
+        f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
+        "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
+        "/ban <user_id> · /unban <user_id>\n/allsites · /takedown <slug>")
+
+
+@owner_only
+async def cmd_grant(update, context):
+    a = context.args
+    try:
+        uid, plan = int(a[0]), a[1].lower()
+        days = int(a[2]) if len(a) > 2 else PLAN_DAYS
+        assert plan in PLANS and 0 < days <= 3650
+    except (IndexError, ValueError, AssertionError):
+        await update.message.reply_text("Usage: /grant <user_id> <pro|premium|ultra|free> [days]")
+        return
+    if plan == "free":
+        ensure_account(uid)
+        with db_lock:
+            db.execute("UPDATE accounts SET plan='free', expires=0 WHERE user_id=?", (uid,))
+            db.commit()
+        await update.message.reply_text(f"{uid} is now on Free.")
+    else:
+        await update.message.reply_text(f"{uid}: {plan} until {date_str(grant_plan(uid, plan, days))}.")
+
+
+async def do_approve(context, oid):
+    try:
+        order, expires = approve_order(oid)
+    except PayError as e:
+        return f"Order #{oid}: {e}"
+    try:
+        await context.bot.send_message(order["user_id"], f"✅ Order #{oid} verified. "
+                                       f"{PLANS[order['plan']]['name']} is active until {date_str(expires)}.")
+    except TelegramError:
+        pass
+    return f"✅ Order #{oid} approved."
+
+
+@owner_only
+async def cmd_approve(update, context):
+    if not context.args or not context.args[0].lstrip("#").isdigit():
+        await update.message.reply_text("Usage: /approve <order number>")
+        return
+    await update.message.reply_text(await do_approve(context, int(context.args[0].lstrip("#"))))
+
+
+async def set_ban(update, context, banned):
+    if not context.args or not context.args[0].isdigit() or int(context.args[0]) == ADMIN_ID:
+        await update.message.reply_text("Usage: /ban <user_id> or /unban <user_id>")
+        return
+    uid = int(context.args[0])
+    ensure_account(uid)
+    with db_lock:
+        db.execute("UPDATE accounts SET banned=? WHERE user_id=?", (int(banned), uid))
+        if banned:
+            db.execute("DELETE FROM sites WHERE chat_id=?", (uid,))
+        db.commit()
+    if banned:
+        stop_current(uid)
+    await update.message.reply_text(f"{uid} {'banned; their sites are offline' if banned else 'unbanned'}.")
+
+
+@owner_only
+async def cmd_ban(update, context):
+    await set_ban(update, context, True)
+
+
+@owner_only
+async def cmd_unban(update, context):
+    await set_ban(update, context, False)
+
+
+@owner_only
+async def cmd_allsites(update, context):
+    rows = db.fetchall("SELECT slug, chat_id, project FROM sites ORDER BY ts DESC LIMIT 40")
+    base = site_base()
+    await send_long(update, "\n".join(f"{slug} · user {uid} · {p}\n{base}/s/{slug}/" for slug, uid, p in rows)
+                    or "No published sites.")
+
+
+@owner_only
+async def cmd_takedown(update, context):
+    n = unpublish_any(context.args[0]) if context.args else 0
+    await update.message.reply_text("Taken down." if n else "Usage: /takedown <slug> (see /allsites)")
+
+
+async def cmd_plans(update, context):
+    text, markup = view_plans(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def cmd_usage(update, context):
+    text, markup = view_usage(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def cmd_paysupport(update, context):
+    o = open_order(update.effective_user.id)
+    who = SUPPORT or "the bot owner"
+    number = f" #{o['id']}" if o else ""
+    await update.message.reply_text(
+        f"Payment help: send {who} your order number{number} "
+        f"and transaction ID.\nYour user ID: {update.effective_user.id}")
+
+
+# ---------- control panel ----------
+def panel(uid):
+    st = get_state(uid)
+    p = st["project"]
+    files, size = project_stats(uid, p) if p else (0, 0)
+    sites = db.fetchone("SELECT COUNT(*) FROM sites WHERE chat_id=?", (uid,))[0]
+    text = ("<b>🛠 Control panel</b>\n\n"
+            f"Plan: <b>{plan_of(uid)['name']}</b>\n"
+            f"Mode: <b>{'🤖 Agent' if st['mode'] == 'brain' else '💬 Chat'}</b>\n"
+            f"Project: <b>{p or 'none'}</b>" + (f" · {files} files, {size / 1024:.0f} KB" if p else "") + "\n"
+            f"Published sites: <b>{sites}</b>\n"
+            f"Status: {'⏳ working' if uid in current else '🟢 idle'}")
+    rows = [
+        [Btn("💬 Chat", callback_data="mode:chat"), Btn("🤖 Agent", callback_data="mode:brain")],
+        [Btn("📁 Projects", callback_data="projects"), Btn("🌐 Sites", callback_data="sites")],
+        [Btn("💎 Subscriptions", callback_data="plans"), Btn("📊 Usage", callback_data="usage")],
+        [Btn("📦 Download ZIP", callback_data="zip"), Btn("🆕 New chat", callback_data="reset")],
+        [Btn("🛑 Stop", callback_data="stop"), Btn("🔄 Refresh", callback_data="panel")]]
+    if uid == ADMIN_ID:
+        ms = model_order(brain=st["mode"] == "brain")
+        text += (f"\nModel: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}"
+                 f"\nPublic URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}"
+                 f"\nPayments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'} · /stats")
+        rows.append([Btn("🧩 Model (all users)", callback_data="models")])
+    return text, Markup(rows)
+
+
+def view_projects(uid):
+    st, names = get_state(uid), list_projects(uid)
+    rows = [[Btn(("✅ " if n == st["project"] else "") + f"📂 {n}", callback_data=f"proj:open:{n}"),
+             Btn("🗑", callback_data=f"proj:del:{n}")] for n in names[:100]]
+    rows += [[Btn("➕ New project", callback_data="proj:new")], [Btn("⬅️ Back", callback_data="panel")]]
+    return ("📁 <b>Projects</b>\nTap to open (switches to Agent), 🗑 to delete." if names
+            else "📁 <b>Projects</b>\nNo projects yet."), Markup(rows)
+
+
+def view_sites(uid):
+    rows_db = db.fetchall("SELECT slug, project FROM sites WHERE chat_id=? ORDER BY ts DESC LIMIT 100", (uid,))
+    base, kb = site_base(), []
+    for slug, project in rows_db:
+        link = (Btn(f"🌐 {project}", url=f"{base}/s/{slug}/") if base
+                else Btn(f"🌐 {project}", callback_data="noop"))
+        kb.append([link, Btn("🗑 Take down", callback_data=f"site:off:{slug}")])
+    kb.append([Btn("⬅️ Back", callback_data="panel")])
+    return ("🌐 <b>Published sites</b>\nTap a name to open it." if rows_db
+            else "🌐 <b>Published sites</b>\nNothing published yet. Use 🤖 Agent and ask for a website."), Markup(kb)
+
+
+def view_models():
+    cur = get_setting("model")
+    rows = [[Btn(("✅ " if m == cur else "") + m, callback_data=f"model:{i}")] for i, m in enumerate(MODELS)]
+    rows.append([Btn(("✅ " if cur not in MODELS else "") + "Auto (list order, falls back on errors)",
+                     callback_data="model:auto")])
+    rows.append([Btn("⬅️ Back", callback_data="panel")])
+    return "🤖 <b>Model</b>\nThe picked model is tried first. Gemma can't use Agent tools.", Markup(rows)
+
+
+async def show(q, text, markup=None):
+    try:
+        await q.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
+                                  link_preview_options=NO_PREVIEW)
+    except BadRequest:
+        pass
+
+
+def stop_current(uid):
+    job = current.get(uid)
+    if not job:
+        return False
+    task, cancel = job
+    cancel.set()
+    task.cancel()
+    return True
+
+
+async def send_zip(message, uid):
+    name = get_state(uid)["project"]
+    if not name or not project_stats(uid, name)[0]:
+        await message.reply_text("No files to download yet.")
+        return
+    buf = await asyncio.to_thread(build_zip, uid, name)
+    if buf.getbuffer().nbytes > 49 * MB:
+        await message.reply_text("This project is too large to send through Telegram (50 MB limit).")
+        return
+    await message.reply_document(document=buf, filename=f"{name}.zip")
+
+
+def reset_history(uid):
+    histories.pop(hist_key(uid), None)
+    pending.pop(uid, None)
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    await q.answer()
+    d = q.data
+    context.user_data.pop("awaiting_new", None)
+    context.user_data.pop("await_tx", None)
+    if d == "panel":
+        await show(q, *panel(uid))
+    elif d == "noop":
+        return
+    elif d == "mode:chat":
+        set_state(uid, mode="chat")
+        await show(q, *panel(uid))
+    elif d == "mode:brain":
+        name, problem = ensure_brain_project(uid)
+        if problem:
+            await q.message.reply_text(problem + " Open one from /projects.")
+            return
+        set_state(uid, mode="brain")
+        await show(q, *panel(uid))
+    elif d == "reset":
+        reset_history(uid)
+        text, markup = panel(uid)
+        await show(q, "🧹 History cleared for this mode. Project files are untouched.\n\n" + text, markup)
+    elif d == "stop":
+        stopped = stop_current(uid)
+        text, markup = panel(uid)
+        await show(q, ("🛑 Stopping…\n\n" if stopped else "Nothing is running.\n\n") + text, markup)
+    elif d == "zip":
+        await send_zip(q.message, uid)
+    elif d == "projects":
+        await show(q, *view_projects(uid))
+    elif d == "sites":
+        await show(q, *view_sites(uid))
+    elif d == "plans":
+        await show(q, *view_plans(uid))
+    elif d == "usage":
+        await show(q, *view_usage(uid))
+    elif d.startswith("buy:"):
+        plan = d.split(":", 1)[1]
+        if plan not in PLANS or uid == ADMIN_ID:
+            return
+        try:
+            old = open_order(uid)
+            if old and old["status"] == "review":
+                raise PayError(f"Order #{old['id']} is waiting for a manual check.")
+            if old and old["plan"] == plan and old["expires"] > time.time():
+                order = old
+            else:
+                order = create_order(uid, plan)
+        except PayError as e:
+            await q.message.reply_text(str(e))
+            return
+        mine = plan_id(uid)
+        await show(q, *view_order(order, PLANS[mine]["name"] if mine not in ("free", plan) else None))
+    elif d.startswith("pay:tx:"):
+        order = get_order(int(d.rsplit(":", 1)[1]))
+        if not order or order["user_id"] != uid:
+            return
+        context.user_data["await_tx"] = order["id"]
+        await q.message.reply_text(f"Paste the transaction hash (0x…) for order #{order['id']}.")
+    elif d.startswith("adm:") and uid == ADMIN_ID:
+        _, action, arg = d.split(":", 2)
+        if action == "ok":
+            await q.message.reply_text(await do_approve(context, int(arg)))
+        elif action == "no":
+            order = get_order(int(arg))
+            if order and order["status"] == "review":
+                with db_lock:
+                    db.execute("UPDATE orders SET status='rejected' WHERE id=?", (order["id"],))
+                    db.commit()
+                try:
+                    await context.bot.send_message(order["user_id"], f"Order #{order['id']} couldn't be "
+                                                   "verified. See /paysupport.")
+                except TelegramError:
+                    pass
+            await q.message.reply_text(f"Order #{arg} rejected.")
+        elif action == "site":
+            await q.message.reply_text("Taken down." if unpublish_any(arg) else "Already offline.")
+    elif d == "models" and uid == ADMIN_ID:
+        await show(q, *view_models())
+    elif d.startswith("model:") and uid == ADMIN_ID:
+        k = d.split(":", 1)[1]
+        set_setting("model", MODELS[int(k)] if k.isdigit() and int(k) < len(MODELS) else None)
+        await show(q, *view_models())
+    elif d.startswith("site:off:"):
+        unpublish(uid, slug=d.split(":", 2)[2])
+        await show(q, *view_sites(uid))
+    elif d == "proj:new":
+        context.user_data["awaiting_new"] = True
+        await show(q, "➕ Send the new project's name (letters, numbers, - and _).",
+                   Markup([[Btn("⬅️ Back", callback_data="projects")]]))
+    elif d.startswith("proj:"):
+        _, action, name = d.split(":", 2)
+        if name not in list_projects(uid):
+            await show(q, *view_projects(uid))
+        elif action == "open":
+            set_state(uid, project=name, mode="brain")
+            await show(q, *view_projects(uid))
+        elif action == "del":
+            await show(q, f"🗑 Delete <b>{name}</b>, all its files and its site?", Markup([[
+                Btn("Yes, delete", callback_data=f"proj:delok:{name}"), Btn("Cancel", callback_data="projects")]]))
+        elif action == "delok":
+            delete_project(uid, name)
+            if get_state(uid)["project"] == name:
+                set_state(uid, project=None)
+            histories.pop((uid, "brain", name), None)
+            await show(q, *view_projects(uid))
+
+
+# ---------- commands and messages ----------
+HELP = """<b>Control panel</b>: /start (buttons for everything)
+/chat · /agent — switch mode
+/new &lt;name&gt; — new project (opens in Agent)
+/projects · /sites — manage projects and published sites
+/zip — download the active project · send a .zip to import one (paid)
+/search &lt;question or link&gt; — live web search and fetch (Premium+)
+/image &lt;prompt&gt; — picture (paid)
+/stop · /continue · /reset
+/unpublish — take the active project's site down
+/plans · /usage · /paysupport — subscriptions
+Photos need a paid plan, voice notes Premium or Ultra."""
+
+
+async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Runs before every handler: private chats only, registers the user, blocks banned users."""
+    user, chat = update.effective_user, update.effective_chat
+    if user is None or user.is_bot or chat is None:
+        raise ApplicationHandlerStop
+    if chat.type != "private":
+        if update.callback_query:
+            await update.callback_query.answer("Message me privately.", show_alert=True)
+        elif update.effective_message and (update.effective_message.text or "").startswith("/"):
+            try:
+                await update.effective_message.reply_text("Please message me in a private chat.")
+            except TelegramError:
+                pass
+        raise ApplicationHandlerStop
+    ensure_account(user.id)
+    if update.message and (update.message.text or "").startswith("/"):
+        context.user_data.pop("await_tx", None)
+        context.user_data.pop("awaiting_new", None)
+    if user.id != ADMIN_ID and is_banned(user.id):
+        if update.callback_query:
+            await update.callback_query.answer("Access blocked.", show_alert=True)
+        raise ApplicationHandlerStop
+
+
+async def cmd_start(update, context):
+    text, markup = panel(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def cmd_help(update, context):
+    await update.message.reply_text(HELP, parse_mode=ParseMode.HTML)
+
+
+async def cmd_chat(update, context):
+    set_state(update.effective_user.id, mode="chat")
+    await update.message.reply_text("💬 Chat mode. Send me a message.")
+
+
+async def cmd_brain(update, context):
+    uid = update.effective_user.id
+    name, problem = ensure_brain_project(uid)
+    if problem:
+        await update.message.reply_text(problem + " Open one from /projects.")
+        return
+    set_state(uid, mode="brain")
+    await update.message.reply_text(
+        f"🤖 Agent mode · project {name}\nTell me what to build, e.g. \"a landing page for my coffee shop\". "
+        "I write the files, publish a link and keep improving it as you ask.")
+
+
+async def cmd_new(update, context):
+    uid = update.effective_user.id
+    name = clean_name(" ".join(context.args))
+    if not name:
+        await update.message.reply_text("Usage: /new project-name  (letters, numbers, - and _)")
+    elif name in list_projects(uid):
+        set_state(uid, project=name, mode="brain")
+        await update.message.reply_text(f"📂 '{name}' already exists, opened it in Agent mode.")
+    else:
+        problem = create_project(uid, name)
+        if problem:
+            await update.message.reply_text(problem)
+            return
+        set_state(uid, project=name, mode="brain")
+        await update.message.reply_text(f"✅ Project '{name}' created and opened in Agent mode. Describe what to build.")
+
+
+async def cmd_projects(update, context):
+    text, markup = view_projects(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def cmd_sites(update, context):
+    text, markup = view_sites(update.effective_user.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+async def cmd_zip(update, context):
+    await send_zip(update.message, update.effective_user.id)
+
+
+async def cmd_unpublish(update, context):
+    uid = update.effective_user.id
+    project = get_state(uid)["project"]
+    n = unpublish(uid, project=project) if project else 0
+    await update.message.reply_text("✅ The site is offline. Ask the Agent to publish it again any time." if n
+                                    else "The active project isn't published.")
+
+
+async def cmd_stop(update, context):
+    stopped = stop_current(update.effective_user.id)
+    await update.message.reply_text("🛑 Stopping…" if stopped else "Nothing is running.")
+
+
+async def cmd_continue(update, context):
+    prompt, search = pending.get(update.effective_user.id) or ("Continue from where you left off.", False)
+    await handle_prompt(update, context, prompt, search=search)
+
+
+async def cmd_reset(update, context):
+    reset_history(update.effective_user.id)
+    await update.message.reply_text("🧹 History cleared for this mode. Project files are untouched.")
+
+
+async def cmd_search(update, context):
+    q = " ".join(context.args).strip()
+    if not q:
+        await update.message.reply_text("Usage: /search latest news about…  (or paste a link to read)")
+        return
+    await handle_prompt(update, context,
+                        f"Use Google Search (and read any link given) for current information and answer "
+                        f"concisely, mentioning the main sources by name. Question: {q}", search=True)
+
+
+async def cmd_image(update, context):
+    uid = update.effective_user.id
+    prompt = " ".join(context.args).strip()
+    if not prompt:
+        await update.message.reply_text("Usage: /image a watercolor fox reading a book under a streetlamp")
+        return
+    problem = busy_reason(uid) or access_block(uid, True, False, False)
+    if not problem and uid != ADMIN_ID and used(uid, "gen", DAY) >= IMAGE_GEN_DAILY:
+        problem = f"You've made {IMAGE_GEN_DAILY} pictures in the last 24 hours."
+    if problem:
+        await update.message.reply_text(problem)
+        return
+    add_usage(uid, "image", 1)
+    add_usage(uid, "gen", 1)
+    task, cancel = start_job(uid, lambda p, _cancel: gen_image(p), prompt)
+    try:
+        sent = await update.message.reply_text(f"{SPARKLE[0]} Painting…")
+        try:
+            data, info = await task
+        except asyncio.CancelledError:
+            await safe_edit(sent, "🛑 Stopped.", html_mode=False)
+            return
+    finally:
+        current.pop(uid, None)
+    if data is None:
+        await safe_edit(sent, f"⚠️ {info}", html_mode=False)
+        return
+    try:
+        await sent.delete()
+    except TelegramError:
+        pass
+    await update.message.reply_photo(photo=io.BytesIO(data), caption=f"🎨 {prompt[:900]}")
+
+
+async def on_photo(update, context):
+    uid = update.effective_user.id
+    problem = busy_reason(uid) or access_block(uid, True, False, False)   # check before downloading
+    if problem:
+        await update.message.reply_text(problem)
+        return
+    photo = update.message.photo[-1]
+    if (photo.file_size or 0) > MAX_IMAGE_BYTES:
+        await update.message.reply_text("That photo is too large (max 5 MB).")
+        return
+    data = bytes(await (await photo.get_file()).download_as_bytearray())
+    caption = (update.message.caption or "").strip() or "Describe this image and help me with it."
+    await handle_prompt(update, context, caption, image=data)
+
+
+async def on_voice(update, context):
+    uid = update.effective_user.id
+    problem = busy_reason(uid) or access_block(uid, False, True, False)
+    if problem:
+        await update.message.reply_text(problem)
+        return
+    v = update.message.voice
+    if (v.duration or 0) > MAX_VOICE_SECONDS or (v.file_size or 0) > MAX_VOICE_BYTES:
+        await update.message.reply_text(f"That voice note is too long (max {MAX_VOICE_SECONDS // 60} min).")
+        return
+    data = bytes(await (await v.get_file()).download_as_bytearray())
+    await handle_prompt(update, context,
+                        "Listen to this voice note and reply to what the person says, in the same language "
+                        "they spoke. If it's a question, answer it; if it's a task, do it.", audio=data)
+
+
+async def on_document(update, context):
+    uid = update.effective_user.id
+    doc = update.message.document
+    if not plan_of(uid)["zip_import"]:
+        await update.message.reply_text("🔒 Uploading .zip projects is on paid plans. /plans")
+        return
+    if not (doc.file_name or "").lower().endswith(".zip"):
+        await update.message.reply_text("Send a .zip file to import it as a project.")
+        return
+    if (doc.file_size or 0) > MAX_ZIP_BYTES:
+        await update.message.reply_text(f"That file is too large (max {MAX_ZIP_BYTES // MB} MB).")
+        return
+    problem = busy_reason(uid)
+    if problem:
+        await update.message.reply_text(problem)
+        return
+    running.add(uid)          # one import or AI task per user at a time
+    try:
+        data = bytes(await (await doc.get_file()).download_as_bytearray())
+        base = clean_name(Path(doc.file_name).stem)[:28] or "imported"
+        name, n, existing = base, 2, list_projects(uid)
+        while name in existing:
+            name, n = f"{base}-{n}", n + 1
+        try:
+            count = await asyncio.get_running_loop().run_in_executor(executor, import_zip, uid, name, data)
+        except ValueError as e:
+            await update.message.reply_text(f"❌ {e}")
+            return
+    finally:
+        running.discard(uid)
+    set_state(uid, project=name, mode="brain")
+    await update.message.reply_text(f"✅ Imported {count} files as project '{name}' (Agent mode).")
+
+
+STOP_WORDS = {"stop", "stop it", "stop!", "halt", "cancel"}
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    if not text:
+        return
+    uid = update.effective_user.id
+    oid = context.user_data.pop("await_tx", None)
+    if oid is None and re.fullmatch(r"\s*(https://bscscan\.com/tx/)?0x[0-9a-fA-F]{64}\s*", text):
+        order = open_order(uid)        # a pasted hash counts even without tapping the button
+        oid = order["id"] if order else None
+    if oid is not None:
+        await submit_tx(update, context, oid, text)
+        return
+    if context.user_data.pop("awaiting_new", False):
+        context.args = text.split()
+        await cmd_new(update, context)
+        return
+    if text.strip().lower().rstrip(".!") in STOP_WORDS and uid in current:
+        await cmd_stop(update, context)
+        return
+    await handle_prompt(update, context, text)
+
+
+async def on_error(update, context):
+    log.error("Unhandled error", exc_info=context.error)
+    msg = getattr(update, "effective_message", None) if isinstance(update, Update) else None
+    if msg is not None:
+        try:
+            await msg.reply_text("⚠️ Something went wrong. Please try again.")
+        except Exception:
+            pass
+
+
+async def post_init(app: Application):
+    commands = [BotCommand(c, d) for c, d in [
+        ("start", "Control panel"), ("chat", "Chat mode"), ("agent", "Agent: build projects and sites"),
+        ("plans", "Subscriptions"), ("usage", "My usage"),
+        ("new", "Create a project"), ("projects", "Projects"), ("sites", "Published sites"),
+        ("zip", "Download active project"), ("search", "Live web search"), ("image", "Generate a picture"),
+        ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
+        ("reset", "Clear this mode's history"), ("unpublish", "Take the active site down"),
+        ("paysupport", "Payment help"), ("help", "All commands")]]
+    await app.bot.set_my_commands(commands)
+
+
+# ---------- web server: health check + published sites ----------
+web = Flask(__name__)
+
+
+@web.get("/")
+def health():
+    return "OK", 200
+
+
+@web.get("/s/<slug>/")
+@web.get("/s/<slug>/<path:rel>")
+def serve_site(slug, rel=""):
+    """Serves a published project straight from the database, live (edits show up immediately).
+    Only web file types are served, and never dotfiles."""
+    not_found = Response("Not found", status=404, mimetype="text/plain")
+    row = db.fetchone("SELECT chat_id, project FROM sites WHERE slug=?", (slug,))
+    if not row:
+        return not_found
+    cid, project = row
+    target = safe_rel(rel) if rel else "index.html"
+    if target is None or any(part.startswith(".") for part in target.split("/") if part):
+        return not_found
+    if target.endswith("/"):
+        candidates = [target + "index.html"]
+    elif not Path(target).suffix:
+        candidates = [target + ".html", target + "/index.html"]
+    else:
+        candidates = [target]
+    for path in candidates:
+        ctype = SITE_TYPES.get(Path(path).suffix.lower())
+        if not ctype:
+            continue
+        r = db.fetchone("SELECT data FROM project_files WHERE chat_id=? AND project=? AND path=?",
+                        (cid, project, path))
+        if r:
+            resp = Response(bytes(r[0]), content_type=ctype)
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+            resp.headers["Cache-Control"] = "public, max-age=30"
+            return resp
+    return not_found
+
+
+def run_flask():
+    web.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)), threaded=True, use_reloader=False)
+
+
+def main():
+    app = Application.builder().token(TOKEN).concurrent_updates(True).post_init(post_init).build()
+    app.add_error_handler(on_error)
+    app.add_handler(TypeHandler(Update, guard), group=-1)
+    for names, fn in ((["start", "menu", "panel"], cmd_start), ("help", cmd_help), ("chat", cmd_chat),
+                      (["agent", "brain"], cmd_brain), ("new", cmd_new), ("projects", cmd_projects),
+                      ("sites", cmd_sites), ("zip", cmd_zip), ("unpublish", cmd_unpublish),
+                      ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
+                      ("search", cmd_search), ("image", cmd_image),
+                      (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
+                      ("stats", cmd_stats), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
+                      ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown)):
+        app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, on_voice))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.Document.ALL, on_document))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message))
+    threading.Thread(target=run_flask, daemon=True).start()
+    print("Bot running... (Ctrl+C to stop)")
+    app.run_polling(close_loop=False)
+
+
+if __name__ == "__main__":
+    main()
