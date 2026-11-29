@@ -1473,7 +1473,7 @@ EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": (
                "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis"),
                "new": ("➕", "New project"), "delete": ("🗑", "Delete / Take down"),
                "folder": ("📂", "Project in the list"), "submit": ("✅", "Submit transaction ID"),
-               "retry": ("🔁", "Submit again"), "pay": ("🟢", "Payment screen title")}
+               "retry": ("🔁", "Submit again"), "stars": ("⭐", "Stars (payment button)"), "pay": ("🟢", "Payment screen title")}
 
 
 def emoji_id(slot):
@@ -1569,7 +1569,7 @@ def view_duration(uid, plan):
 def view_methods(uid, plan, days):
     rows = []
     if STARS.get(plan):
-        rows.append([Btn(f"⭐ Telegram Stars · {stars_price(plan, days)}", callback_data=f"stars:{plan}:{days}")])
+        rows.append([emoji_button("stars", f"Telegram Stars · {stars_price(plan, days)}", f"stars:{plan}:{days}")])
     if TON_ADDRESS:
         rows.append([Btn("💎 TON / Tonkeeper", callback_data=f"ton:{plan}:{days}")])
     if PAY_ADDRESS:
