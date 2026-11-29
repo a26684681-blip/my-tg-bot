@@ -1444,7 +1444,7 @@ EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": (
                "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis"),
                "new": ("➕", "New project"), "delete": ("🗑", "Delete / Take down"),
                "folder": ("📂", "Project in the list"), "submit": ("✅", "Submit transaction ID"),
-               "retry": ("🔁", "Submit again")}
+               "retry": ("🔁", "Submit again"), "pay": ("🟢", "Payment screen title")}
 
 
 def emoji_id(slot):
@@ -1567,7 +1567,7 @@ def view_order(order, replaces=None):
     support = f"{esc(SUPPORT)} " if SUPPORT else "the bot owner "
     warn = (f"\n⚠️ This replaces your {replaces} plan; its remaining time is not carried over.\n"
             if replaces else "")
-    text = (f"🟢 <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} — USDT (BEP-20)</b>\n"
+    text = (f"{emoji_html('pay')} <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} — USDT (BEP-20)</b>\n"
             f"Order #{order['id']}\n{warn}\n"
             f"Send exactly this amount:\n<code>{amount_text(order['amount'])}</code> USDT\n\n"
             f"To this address, on BNB Smart Chain (BEP-20):\n<code>{PAY_ADDRESS}</code>\n\n"
