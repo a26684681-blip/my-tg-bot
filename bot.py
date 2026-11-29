@@ -1553,17 +1553,27 @@ STARS_ON = any(STARS.values())
 
 
 def view_duration(uid, plan):
-    p = PLANS[plan]
+    """Every duration with all payment methods side by side, so nobody thinks Stars is the only way."""
+    p, owner = PLANS[plan], uid == ADMIN_ID
     rows = []
-    for days, (label, _) in DURATIONS.items():
-        bits = [f"${price_usd(plan, days)}"] + ([f"⭐{stars_price(plan, days)}"] if STARS.get(plan) else [])
-        rows.append([Btn(f"{label} · " + " · ".join(bits), callback_data=f"dur:{plan}:{days}")])
+    for days in DURATIONS:
+        rows.append([Btn(f"━━ {dur_label(days)} · ${price_usd(plan, days)} ━━", callback_data="noop")])
+        row = []
+        if STARS.get(plan):
+            row.append(emoji_button("stars", f"{stars_price(plan, days)} Stars", f"stars:{plan}:{days}"))
+        if TON_ADDRESS or owner:
+            row.append(Btn("💎 TON" + ("" if TON_ADDRESS else " ✗"), callback_data=f"ton:{plan}:{days}" if TON_ADDRESS else "noop"))
+        if PAY_ADDRESS or owner:
+            row.append(Btn("🟢 USDT" + ("" if PAY_ADDRESS else " ✗"), callback_data=f"buy:{plan}:{days}" if PAY_ADDRESS else "noop"))
+        rows.append(row)
     rows.append([emoji_button("back", "Back", "plans")])
     mine = plan_id(uid)
     warn = (f"\n⚠️ This replaces your {PLANS[mine]['name']} plan; its remaining time is not carried over."
             if mine not in ("free", plan) and uid != ADMIN_ID else "")
-    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — how long?\nBuying the same plan again adds time "
-            f"(2 × 1 day = 2 days).{warn}"), Markup(rows)
+    hint = "\n<i>Owner: ✗ = not set up (add TON_ADDRESS / PAY_ADDRESS).</i>" if owner and not (TON_ADDRESS and PAY_ADDRESS) else ""
+    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — pick how long and how to pay\n"
+            f"Stars, TON (Tonkeeper) or USDT (Binance, BEP-20). Buying the same plan again adds time "
+            f"(2 × 1 day = 2 days).{warn}{hint}"), Markup(rows)
 
 
 def view_methods(uid, plan, days):
