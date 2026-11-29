@@ -15,11 +15,11 @@ from pathlib import Path
 from collections import deque
 from dotenv import load_dotenv
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup,
-                      BotCommand, LinkPreviewOptions)
+                      BotCommand, LinkPreviewOptions, LabeledPrice)
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
-                          CallbackQueryHandler, TypeHandler, ContextTypes, filters)
+                          CallbackQueryHandler, TypeHandler, PreCheckoutQueryHandler, ContextTypes, filters)
 import google.genai as genai
 from google.genai import types as gt
 from flask import Flask, Response
@@ -166,8 +166,15 @@ for _stmt in (
     f"CREATE TABLE IF NOT EXISTS orders(id {T_INT} PRIMARY KEY, user_id {T_INT}, plan TEXT, amount {T_INT}, "
     f"created {T_REAL}, expires {T_REAL}, status TEXT, tx TEXT)",
     f"CREATE TABLE IF NOT EXISTS used_tx(tx TEXT PRIMARY KEY, order_id {T_INT})",
+    f"CREATE TABLE IF NOT EXISTS ton_orders(id {T_INT} PRIMARY KEY, user_id {T_INT}, plan TEXT, nano {T_INT}, "
+    f"comment TEXT, created {T_REAL}, expires {T_REAL}, status TEXT, days {T_INT} DEFAULT 30)",
 ):
     db.execute(_stmt)
+for _t in ("orders", "ton_orders"):     # older databases: add the purchased duration
+    try:
+        db.execute(f"ALTER TABLE {_t} ADD COLUMN {'IF NOT EXISTS ' if db.pg else ''}days {T_INT} DEFAULT 30")
+    except Exception:
+        pass
 db.execute("DELETE FROM usage_log WHERE ts<?", (time.time() - 31 * 86400,))
 db.commit()
 
@@ -266,6 +273,14 @@ OWNER_PLAN = dict(name="Owner", price=None, projects=10**9, storage=10**15, week
                   tasks=None, steps=None, task_tokens=None,
                   zip_import=True, images=None, search=True, voice=True)
 PLAN_DAYS = 30
+# Durations a plan can be bought for: days -> (label, share of the monthly price). Buying the same plan again
+# adds the time on top (2 x 1 day = 2 days). Edit the shares to change the prices.
+DURATIONS = {1: ("1 day", Decimal("0.12")), 7: ("1 week", Decimal("0.40")), 30: ("1 month", Decimal("1"))}
+# Telegram Stars (currency "XTR"): price of each plan in Stars. Override with STARS_PRO / STARS_PREMIUM / STARS_ULTRA.
+# 0 disables Stars for that plan.
+STARS = {"pro": int(os.environ.get("STARS_PRO", "500")),
+         "premium": int(os.environ.get("STARS_PREMIUM", "1000")),
+         "ultra": int(os.environ.get("STARS_ULTRA", "2500"))}
 IMAGE_GEN_DAILY = int(os.environ.get("IMAGE_GEN_DAILY", "100"))   # hard cap on /image, any paid plan
 
 PAY_ADDRESS = os.environ.get("PAY_ADDRESS", "").strip()
@@ -283,6 +298,20 @@ SHORTFALL = Decimal("1")      # up to 1 USDT short is accepted, after the owner'
 MAX_ORDERS_PER_DAY = 5
 UNIT = Decimal("0.0001")      # order amounts are stored as integers of this unit
 WEI = Decimal(10) ** 18
+
+
+def dur_label(days):
+    return DURATIONS[days][0] if days in DURATIONS else f"{days} days"
+
+
+def price_usd(plan, days):
+    """USD price of `days` of `plan`, rounded up to cents."""
+    return (Decimal(PLANS[plan]["price"]) * DURATIONS[days][1]).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+
+
+def stars_price(plan, days):
+    base = STARS.get(plan, 0)
+    return max(1, int((base * DURATIONS[days][1]).to_integral_value(rounding="ROUND_CEILING"))) if base else 0
 
 
 def plan_id(uid):
@@ -355,9 +384,9 @@ def amount_text(units):
     return f"{Decimal(units) * UNIT:.4f}"
 
 
-def create_order(uid, plan):
+def create_order(uid, plan, days=PLAN_DAYS):
     """One open order per user. The amount is unique among all orders of the last 48 h."""
-    price = PLANS[plan]["price"]
+    price = price_usd(plan, days) if PLANS[plan]["price"] and days in DURATIONS else None
     if not PAY_ADDRESS or not price:
         raise PayError("Payments aren't available right now.")
     now = time.time()
@@ -373,15 +402,15 @@ def create_order(uid, plan):
         amount = secrets.choice(free)
         db.execute("UPDATE orders SET status='cancelled' WHERE user_id=? AND status='pending'", (uid,))
         oid = db.fetchone("SELECT COALESCE(MAX(id), 0) + 1 FROM orders")[0]
-        db.execute("INSERT INTO orders(id, user_id, plan, amount, created, expires, status) "
-                   "VALUES(?,?,?,?,?,?,'pending')", (oid, uid, plan, amount, now, now + ORDER_TTL))
+        db.execute("INSERT INTO orders(id, user_id, plan, amount, created, expires, status, days) "
+                   "VALUES(?,?,?,?,?,?,'pending',?)", (oid, uid, plan, amount, now, now + ORDER_TTL, days))
     return get_order(oid)
 
 
 def get_order(oid):
-    r = db.fetchone("SELECT id, user_id, plan, amount, created, expires, status, tx FROM orders WHERE id=?",
-                    (oid,))
-    return dict(zip(("id", "user_id", "plan", "amount", "created", "expires", "status", "tx"), r)) if r else None
+    r = db.fetchone("SELECT id, user_id, plan, amount, created, expires, status, tx, COALESCE(days, 30) "
+                    "FROM orders WHERE id=?", (oid,))
+    return dict(zip(("id", "user_id", "plan", "amount", "created", "expires", "status", "tx", "days"), r)) if r else None
 
 
 def open_order(uid):
@@ -453,7 +482,7 @@ def verify_payment(oid, uid, tx):
     if not order["created"] - CLOCK_SKEW <= sent_at <= order["expires"] + CLOCK_SKEW:
         raise PayError("That transaction wasn't sent while this order was valid.")
     expected = Decimal(order["amount"]) * UNIT
-    if received < expected - SHORTFALL:
+    if received < expected - min(SHORTFALL, expected / 5):
         raise PayError(f"Only {received:.4f} USDT arrived; this order needs {expected:.4f}.")
     with db.transaction():
         order = get_order(oid)                 # re-read inside the lock
@@ -469,7 +498,7 @@ def verify_payment(oid, uid, tx):
             return "review", f"amount differs: received {received:.4f}, expected {expected:.4f}"
         db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,?)", (tx, oid))
         db.execute("UPDATE orders SET status='paid', tx=? WHERE id=?", (tx, oid))
-        return "paid", grant_plan(order["user_id"], order["plan"])
+        return "paid", grant_plan(order["user_id"], order["plan"], order["days"])
 
 
 def check_open(order):
@@ -494,7 +523,7 @@ def approve_order(oid):
                 raise PayError("Its transaction was already credited to another order.")
             db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,?)", (order["tx"], oid))
         db.execute("UPDATE orders SET status='paid' WHERE id=?", (oid,))
-        return order, grant_plan(order["user_id"], order["plan"])
+        return order, grant_plan(order["user_id"], order["plan"], order["days"])
 
 
 # ---------- projects (stored in the DB, so they survive redeploys) ----------
@@ -1509,15 +1538,45 @@ def default_msg(key):
     if key == "plans_intro":
         return "Choose the space that fits your projects."
     if key == "plans_footer":
-        return (f"Paid plans expire after {PLAN_DAYS} days unless renewed. "
-                "Existing projects are never deleted on expiry.\n"
-                "<i>Pay in USDT (BEP-20). Exact amounts are credited automatically.</i>")
+        return (f"Paid plans run for the time you buy (1 day, 1 week or 1 month). "
+                "Buying the same plan again adds time. Existing projects are never deleted on expiry.\n"
+                "<i>Pay with Telegram Stars, TON (Tonkeeper or any wallet) or USDT on BEP-20.</i>")
     return plan_lines(key[len("plan_"):])
 
 
 def msg(key):
     """The owner's custom text for this key, or the built-in default."""
     return get_setting("msg:" + key) or default_msg(key)
+
+
+STARS_ON = any(STARS.values())
+
+
+def view_duration(uid, plan):
+    p = PLANS[plan]
+    rows = []
+    for days, (label, _) in DURATIONS.items():
+        bits = [f"${price_usd(plan, days)}"] + ([f"⭐{stars_price(plan, days)}"] if STARS.get(plan) else [])
+        rows.append([Btn(f"{label} · " + " · ".join(bits), callback_data=f"dur:{plan}:{days}")])
+    rows.append([emoji_button("back", "Back", "plans")])
+    mine = plan_id(uid)
+    warn = (f"\n⚠️ This replaces your {PLANS[mine]['name']} plan; its remaining time is not carried over."
+            if mine not in ("free", plan) and uid != ADMIN_ID else "")
+    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — how long?\nBuying the same plan again adds time "
+            f"(2 × 1 day = 2 days).{warn}"), Markup(rows)
+
+
+def view_methods(uid, plan, days):
+    rows = []
+    if STARS.get(plan):
+        rows.append([Btn(f"⭐ Telegram Stars · {stars_price(plan, days)}", callback_data=f"stars:{plan}:{days}")])
+    if TON_ADDRESS:
+        rows.append([Btn("💎 TON / Tonkeeper", callback_data=f"ton:{plan}:{days}")])
+    if PAY_ADDRESS:
+        rows.append([Btn(f"🟢 USDT (BEP-20) · ${price_usd(plan, days)}", callback_data=f"buy:{plan}:{days}")])
+    rows.append([emoji_button("back", "Back", f"pick:{plan}")])
+    return (f"{emoji_html('diamond')} <b>{PLANS[plan]['name']} · {dur_label(days)}</b> — ${price_usd(plan, days)}\n"
+            "Choose how to pay:"), Markup(rows)
 
 
 def view_plans(uid):
@@ -1533,10 +1592,11 @@ def view_plans(uid):
     text = (f"{emoji_html('diamond')} <b>Subscriptions</b>\n{msg('plans_intro')}\n\n" + "\n".join(blocks)
             + "\n" + msg("plans_footer"))
     rows = []
-    for pid, p in PLANS.items():      # buy buttons for everyone, the owner included (so payments can be tested)
-        if p["price"]:
-            verb = "Renew" if pid == mine and uid != ADMIN_ID else "Get"
-            rows.append([emoji_button("diamond", f"{verb} {p['name']} · ${p['price']}", f"buy:{pid}", green=True)])
+    if STARS_ON or PAY_ADDRESS or TON_ADDRESS:
+        for pid, p in PLANS.items():      # buy buttons for everyone, the owner included (so payments can be tested)
+            if p["price"]:
+                verb = "Renew" if pid == mine and uid != ADMIN_ID else "Get"
+                rows.append([emoji_button("diamond", f"{verb} {p['name']}", f"pick:{pid}", green=True)])
     rows.append([emoji_button("usage", "My usage", "usage"), emoji_button("back", "Back", "panel")])
     return text, Markup(rows)
 
@@ -1567,7 +1627,7 @@ def view_order(order, replaces=None):
     support = f"{esc(SUPPORT)} " if SUPPORT else "the bot owner "
     warn = (f"\n⚠️ This replaces your {replaces} plan; its remaining time is not carried over.\n"
             if replaces else "")
-    text = (f"{emoji_html('pay')} <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} — USDT (BEP-20)</b>\n"
+    text = (f"{emoji_html('pay')} <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} · {dur_label(order['days'])} — USDT (BEP-20)</b>\n"
             f"Order #{order['id']}\n{warn}\n"
             f"Send exactly this amount:\n<code>{amount_text(order['amount'])}</code> USDT\n\n"
             f"To this address, on BNB Smart Chain (BEP-20):\n<code>{PAY_ADDRESS}</code>\n\n"
@@ -1636,6 +1696,197 @@ async def submit_tx(update, context, oid, text):
         checking.discard(uid)
 
 
+# ---------- TON payments (Tonkeeper, any TON wallet) ----------
+# Env: TON_ADDRESS (your TON wallet; TON payments are off without it)
+TON_ADDRESS = os.environ.get("TON_ADDRESS", "").strip()
+TONCENTER = "https://toncenter.com/api/v2"
+TON_TOLERANCE = 10_000_000          # 0.01 TON short is accepted (rounding)
+_ton_rate = {"v": 0.0, "ts": 0.0}
+
+
+def http_json(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "bot/1.0", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+def ton_usd():
+    """Price of 1 TON in USD (cached 5 min); the last known price is used if a fetch fails."""
+    if time.time() - _ton_rate["ts"] < 300 and _ton_rate["v"]:
+        return _ton_rate["v"]
+    try:
+        v = float(http_json("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd")
+                  ["the-open-network"]["usd"])
+        if v > 0:
+            _ton_rate.update(v=v, ts=time.time())
+            return v
+    except Exception as e:
+        log.warning("TON rate fetch failed: %s", str(e)[:150])
+    return _ton_rate["v"]
+
+
+def ton_row(oid):
+    r = db.fetchone("SELECT id, user_id, plan, nano, comment, created, expires, status, COALESCE(days, 30) "
+                    "FROM ton_orders WHERE id=?", (oid,))
+    return dict(zip(("id", "user_id", "plan", "nano", "comment", "created", "expires", "status", "days"), r)) if r else None
+
+
+def create_ton_order(uid, plan, days=PLAN_DAYS):
+    price = price_usd(plan, days) if PLANS[plan]["price"] and days in DURATIONS else None
+    if not TON_ADDRESS or not price:
+        raise PayError("TON payments aren't available right now.")
+    rate = ton_usd()
+    if not rate:
+        raise PayError("Couldn't get the TON price right now. Try again in a minute.")
+    nano = int((Decimal(price) / Decimal(str(rate)) * 100).to_integral_value(rounding='ROUND_CEILING')) * 10_000_000   # up to 0.01 TON
+    now = time.time()
+    with db.transaction():
+        n = db.fetchone("SELECT COUNT(*) FROM ton_orders WHERE user_id=? AND created>?", (uid, now - DAY))[0]
+        if n >= MAX_ORDERS_PER_DAY:
+            raise PayError("Too many orders today. Use your latest one, or try again tomorrow.")
+        db.execute("UPDATE ton_orders SET status='cancelled' WHERE user_id=? AND status='pending'", (uid,))
+        oid = db.fetchone("SELECT COALESCE(MAX(id), 0) + 1 FROM ton_orders")[0]
+        comment = "bot" + "".join(secrets.choice(_SLUG_CHARS) for _ in range(10))
+        db.execute("INSERT INTO ton_orders(id, user_id, plan, nano, comment, created, expires, status, days) "
+                   "VALUES(?,?,?,?,?,?,?,'pending',?)", (oid, uid, plan, nano, comment, now, now + ORDER_TTL, days))
+    return ton_row(oid)
+
+
+def _ton_comment(msg):
+    text = msg.get("message")
+    if not text:
+        try:
+            import base64
+            text = base64.b64decode((msg.get("msg_data") or {}).get("text", "")).decode("utf-8", "ignore")
+        except Exception:
+            text = ""
+    return (text or "").strip()
+
+
+def ton_find(order):
+    """-> (nano_received, utime, tx_hash) of the incoming transfer carrying the order's comment, or None."""
+    url = f"{TONCENTER}/getTransactions?address={TON_ADDRESS}&limit=100&archival=true"
+    data = http_json(url)
+    if not data.get("ok"):
+        raise RuntimeError(str(data)[:200])
+    best = None
+    for t in data.get("result", []):
+        m = t.get("in_msg") or {}
+        if _ton_comment(m) == order["comment"] and int(m.get("value") or 0) > 0:
+            cand = (int(m["value"]), int(t["utime"]), t["transaction_id"]["hash"])
+            best = cand if best is None or cand[0] > best[0] else best
+    return best
+
+
+def verify_ton(oid, uid):
+    """Blocking. Returns expires on success; raises PayError otherwise."""
+    order = ton_row(oid)
+    if not order or order["user_id"] != uid:
+        raise PayError("Order not found.")
+    if order["status"] == "paid":
+        raise PayError("This order is already paid.")
+    if order["status"] != "pending":
+        raise PayError("This order is no longer open. Start again from /plans.")
+    try:
+        found = ton_find(order)
+    except Exception as e:
+        log.warning("toncenter: %s", str(e)[:200])
+        raise PayError("Couldn't reach the TON network right now. Tap the button again in a minute.")
+    if not found:
+        raise PayError("Nothing received yet. TON transfers take 10–30 seconds; tap the button again shortly.")
+    value, sent_at, txh = found
+    if not order["created"] - CLOCK_SKEW <= sent_at <= order["expires"] + CLOCK_SKEW:
+        raise PayError("That transfer wasn't sent while this order was valid. See /paysupport.")
+    if value < order["nano"] - TON_TOLERANCE:
+        raise PayError(f"Only {value / 1e9:.2f} TON arrived; this order needs {order['nano'] / 1e9:.2f}. "
+                       "See /paysupport.")
+    with db.transaction():
+        order = ton_row(oid)
+        if order["status"] != "pending" or db.fetchone("SELECT 1 FROM used_tx WHERE tx=?", ("ton:" + txh,)):
+            raise PayError("This order is already paid.")
+        db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,?)", ("ton:" + txh, oid))
+        db.execute("UPDATE ton_orders SET status='paid' WHERE id=?", (oid,))
+        return grant_plan(uid, order["plan"], order["days"])
+
+
+def view_ton_order(order):
+    left = max(0, int((order["expires"] - time.time()) // 60 + 1))
+    amount = f"{order['nano'] / 1e9:.2f}"
+    text = (f"💎 <b>{esc(BOT_NAME)} {PLANS[order['plan']]['name']} · {dur_label(order['days'])} — TON</b>\nOrder #{order['id']}\n\n"
+            f"Send exactly:\n<code>{amount}</code> TON\n\nTo this address:\n<code>{TON_ADDRESS}</code>\n\n"
+            f"<b>With this comment (required):</b>\n<code>{order['comment']}</code>\n\n"
+            "The easy way: tap “Open in Tonkeeper” — the address, amount and comment are filled in for you. "
+            "Without the comment, I can't match your payment.\n\n"
+            f"The TON amount is fixed for this order (${price_usd(order['plan'], order['days'])} at today's rate). "
+            f"Valid for {left} more minutes. After sending, tap “I've paid”.")
+    link = (f"https://app.tonkeeper.com/transfer/{TON_ADDRESS}?amount={order['nano']}&text={order['comment']}")
+    return text, Markup([[Btn("💎 Open in Tonkeeper", url=link)],
+                         [Btn("✅ I've paid", callback_data=f"ton:chk:{order['id']}")],
+                         [emoji_button("back", "Plans", "plans")]])
+
+
+# ---------- Telegram Stars payments ----------
+async def send_stars_invoice(context, uid, plan, days):
+    p, price = PLANS[plan], stars_price(plan, days)
+    await context.bot.send_invoice(
+        chat_id=uid, title=f"{BOT_NAME} {p['name']} · {dur_label(days)}",
+        description=f"{p['name']} plan for {dur_label(days)}. Buying the same plan again adds time.",
+        payload=f"plan:{plan}:{days}:{uid}", currency="XTR", prices=[LabeledPrice(f"{p['name']} · {dur_label(days)}", price)])
+
+
+async def on_precheckout(update, context):
+    q = update.pre_checkout_query
+    ok, err = True, None
+    try:
+        _, plan, days, owner = q.invoice_payload.split(":")
+        days = int(days)
+        if (q.currency != "XTR" or plan not in STARS or days not in DURATIONS or not STARS[plan]
+                or int(owner) != q.from_user.id or q.total_amount != stars_price(plan, days)
+                or is_banned(q.from_user.id)):
+            ok, err = False, "This invoice is no longer valid. Open /plans and try again."
+    except Exception:
+        ok, err = False, "Invalid invoice."
+    await q.answer(ok=ok, error_message=err)
+
+
+async def on_paid(update, context):
+    m, uid = update.message, update.effective_user.id
+    sp = m.successful_payment
+    try:
+        _, plan, days, owner = sp.invoice_payload.split(":")
+        days = int(days)
+        assert (sp.currency == "XTR" and plan in STARS and days in DURATIONS and int(owner) == uid
+                and sp.total_amount >= stars_price(plan, days))
+    except Exception:
+        log.error("odd Stars payment from %s: %s", uid, sp)
+        await m.reply_text("⚠️ I received a payment I couldn't match to a plan. See /paysupport.")
+        await notify_owner(context, f"⚠️ Unmatched Stars payment from <code>{uid}</code>: {esc(sp.invoice_payload)} · "
+                                    f"{sp.total_amount} XTR · <code>{esc(sp.telegram_payment_charge_id)}</code>")
+        return
+    charge = "stars:" + sp.telegram_payment_charge_id
+    with db.transaction():
+        if db.fetchone("SELECT 1 FROM used_tx WHERE tx=?", (charge,)):
+            return                                   # Telegram re-delivered the same payment
+        db.execute("INSERT INTO used_tx(tx, order_id) VALUES(?,0)", (charge,))
+        expires = grant_plan(uid, plan, days)
+    await m.reply_text(f"✅ Payment received. {PLANS[plan]['name']} is active until {date_str(expires)}.")
+    await notify_owner(context, f"⭐ Stars payment: {plan} {dur_label(days)} · user <code>{uid}</code> · {sp.total_amount} XTR · "
+                                f"<code>{esc(sp.telegram_payment_charge_id)}</code>")
+
+
+@owner_only
+async def cmd_refund(update, context):
+    """/refund <user_id> <charge_id> returns the Stars; the plan stays until you /grant free."""
+    if len(context.args) != 2 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /refund <user_id> <telegram_payment_charge_id>")
+        return
+    try:
+        await context.bot.refund_star_payment(int(context.args[0]), context.args[1])
+        await update.message.reply_text("✅ Refunded. Use /grant <user_id> free to remove the plan.")
+    except TelegramError as e:
+        await update.message.reply_text(f"Refund failed: {e}")
+
+
 # ---------- owner commands ----------
 def owner_only(fn):
     async def wrapped(update, context):
@@ -1656,7 +1907,7 @@ async def cmd_stats(update, context):
         f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
         f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
         "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
-        "/ban <user_id> · /unban <user_id>\n/allsites · /takedown <slug>\n"
+        "/ban <user_id> · /unban <user_id> · /refund <user_id> <charge_id>\n/allsites · /takedown <slug>\n"
         "/setmsg · /getmsg · /resetmsg — edit the plans texts")
 
 
@@ -1890,7 +2141,7 @@ def view_admin(uid):
     text = (f"{emoji_html('admin')} <b>Admin</b>\n\n"
             f"Model: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}\n"
             f"Public URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}\n"
-            f"Payments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'}\n"
+            f"Payments: ⭐ Stars ✅ · TON {'✅' if TON_ADDRESS else '⚠️ off (add TON_ADDRESS)'} · USDT {'✅' if PAY_ADDRESS else '⚠️ off (add PAY_ADDRESS)'}\n"
             f"Welcome video: {'✅ ' + media[0] if media else 'none'}\n\n"
             "/stats · /setmsg (edit texts)")
     video = [Btn("🎬 Set welcome video", callback_data="video:set")]
@@ -2064,23 +2315,66 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(q, *view_plans(uid))
     elif d == "usage":
         await show(q, *view_usage(uid))
-    elif d.startswith("buy:"):
+    elif d.startswith("pick:"):
         plan = d.split(":", 1)[1]
-        if plan not in PLANS or not PLANS[plan]["price"]:
+        if plan in PLANS and PLANS[plan]["price"]:
+            await show(q, *view_duration(uid, plan))
+    elif d.startswith("dur:"):
+        _, plan, days = d.split(":")
+        if plan in PLANS and PLANS[plan]["price"] and int(days) in DURATIONS:
+            await show(q, *view_methods(uid, plan, int(days)))
+    elif d.startswith("buy:"):
+        _, plan, days = d.split(":")
+        days = int(days)
+        if plan not in PLANS or not PLANS[plan]["price"] or days not in DURATIONS:
             return
         try:
             old = open_order(uid)
             if old and old["status"] == "review":
                 raise PayError(f"Order #{old['id']} is waiting for a manual check.")
-            if old and old["plan"] == plan and old["expires"] > time.time():
+            if old and old["plan"] == plan and old["days"] == days and old["expires"] > time.time():
                 order = old
             else:
-                order = create_order(uid, plan)
+                order = create_order(uid, plan, days)
         except PayError as e:
             await q.message.reply_text(str(e))
             return
         mine = plan_id(uid)
         await show(q, *view_order(order, PLANS[mine]["name"] if mine not in ("free", plan) else None))
+    elif d.startswith("ton:chk:"):
+        oid = int(d.rsplit(":", 1)[1])
+        try:
+            expires = await asyncio.to_thread(verify_ton, oid, uid)
+        except PayError as e:
+            await q.message.reply_text(f"⚠️ {e}")
+            return
+        order = ton_row(oid)
+        await q.message.reply_text(f"✅ Payment received. {PLANS[order['plan']]['name']} is active until {date_str(expires)}.")
+        await notify_owner(context, f"💎 TON order #{oid} paid: {order['plan']} · user <code>{uid}</code> · "
+                                    f"{order['nano'] / 1e9:.2f} TON")
+    elif d.startswith("ton:"):
+        _, plan, days = d.split(":")
+        days = int(days)
+        if plan not in PLANS or not PLANS[plan]["price"] or days not in DURATIONS or not TON_ADDRESS:
+            return
+        try:
+            row = db.fetchone("SELECT id FROM ton_orders WHERE user_id=? AND plan=? AND status='pending' AND expires>? "
+                              "AND COALESCE(days, 30)=? ORDER BY id DESC LIMIT 1", (uid, plan, time.time() + 300, days))
+            order = ton_row(row[0]) if row else await asyncio.to_thread(create_ton_order, uid, plan, days)
+        except PayError as e:
+            await q.message.reply_text(str(e))
+            return
+        await show(q, *view_ton_order(order))
+    elif d.startswith("stars:"):
+        _, plan, days = d.split(":")
+        days = int(days)
+        if plan not in PLANS or not PLANS[plan]["price"] or not STARS.get(plan) or days not in DURATIONS:
+            return
+        try:
+            await send_stars_invoice(context, uid, plan, days)
+        except TelegramError as e:
+            log.warning("invoice failed: %s", e)
+            await q.message.reply_text("⚠️ Couldn't create the invoice. Try again in a moment.")
     elif d.startswith("pay:tx:"):
         order = get_order(int(d.rsplit(":", 1)[1]))
         if not order or order["user_id"] != uid:
@@ -2166,6 +2460,8 @@ Photos need a paid plan, voice notes Premium or Ultra."""
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Runs before every handler: private chats only, registers the user, blocks banned users."""
     user, chat = update.effective_user, update.effective_chat
+    if update.pre_checkout_query:      # no chat on these; on_precheckout does its own ban check
+        return
     if user is None or user.is_bot or chat is None:
         raise ApplicationHandlerStop
     if chat.type != "private":
@@ -2505,12 +2801,14 @@ def main():
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
                       ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
-                      ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
+                      ("refund", cmd_refund), ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
         app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.VIDEO | filters.ANIMATION), on_video))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.Document.ALL, on_document))
+    app.add_handler(PreCheckoutQueryHandler(on_precheckout))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.SUCCESSFUL_PAYMENT, on_paid))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message))
     threading.Thread(target=run_flask, daemon=True).start()
