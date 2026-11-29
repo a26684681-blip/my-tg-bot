@@ -1570,10 +1570,14 @@ def view_methods(uid, plan, days):
     rows = []
     if STARS.get(plan):
         rows.append([emoji_button("stars", f"Telegram Stars · {stars_price(plan, days)}", f"stars:{plan}:{days}")])
-    if TON_ADDRESS:
-        rows.append([Btn("💎 TON / Tonkeeper", callback_data=f"ton:{plan}:{days}")])
-    if PAY_ADDRESS:
-        rows.append([Btn(f"🟢 USDT (BEP-20) · ${price_usd(plan, days)}", callback_data=f"buy:{plan}:{days}")])
+    owner = uid == ADMIN_ID      # the owner also sees methods that aren't set up yet, so a missing env is obvious
+    if TON_ADDRESS or owner:
+        rows.append([Btn("💎 TON / Tonkeeper" + ("" if TON_ADDRESS else " (owner: set TON_ADDRESS)"),
+                         callback_data=f"ton:{plan}:{days}" if TON_ADDRESS else "noop")])
+    if PAY_ADDRESS or owner:
+        rows.append([Btn(f"🟢 USDT / Binance (BEP-20) · ${price_usd(plan, days)}"
+                         + ("" if PAY_ADDRESS else " (owner: set PAY_ADDRESS)"),
+                         callback_data=f"buy:{plan}:{days}" if PAY_ADDRESS else "noop")])
     rows.append([emoji_button("back", "Back", f"pick:{plan}")])
     return (f"{emoji_html('diamond')} <b>{PLANS[plan]['name']} · {dur_label(days)}</b> — ${price_usd(plan, days)}\n"
             "Choose how to pay:"), Markup(rows)
@@ -2818,6 +2822,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message))
     threading.Thread(target=run_flask, daemon=True).start()
+    log.info("Payments: Stars %s | TON %s | USDT %s", "on" if STARS_ON else "off",
+             "on" if TON_ADDRESS else "OFF (TON_ADDRESS not set)", "on" if PAY_ADDRESS else "OFF (PAY_ADDRESS not set)")
     print("Bot running... (Ctrl+C to stop)")
     app.run_polling(close_loop=False)
 
