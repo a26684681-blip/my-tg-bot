@@ -1828,6 +1828,11 @@ def view_ton_order(order):
 # ---------- Telegram Stars payments ----------
 async def send_stars_invoice(context, uid, plan, days):
     p, price = PLANS[plan], stars_price(plan, days)
+    try:   # the invoice sheet itself can't hold custom emoji, so a styled line goes right above it
+        await context.bot.send_message(uid, f"{emoji_html('stars')} <b>{p['name']} · {dur_label(days)}</b> — {price} Stars",
+                                       parse_mode=ParseMode.HTML)
+    except TelegramError:
+        pass
     await context.bot.send_invoice(
         chat_id=uid, title=f"{BOT_NAME} {p['name']} · {dur_label(days)}",
         description=f"{p['name']} plan for {dur_label(days)}. Buying the same plan again adds time.",
@@ -1874,9 +1879,10 @@ async def on_paid(update, context):
                                 f"<code>{esc(sp.telegram_payment_charge_id)}</code>")
 
 
-@owner_only
 async def cmd_refund(update, context):
     """/refund <user_id> <charge_id> returns the Stars; the plan stays until you /grant free."""
+    if update.effective_user.id != ADMIN_ID:
+        return
     if len(context.args) != 2 or not context.args[0].isdigit():
         await update.message.reply_text("Usage: /refund <user_id> <telegram_payment_charge_id>")
         return
