@@ -1435,10 +1435,32 @@ def date_str(ts):
     return time.strftime("%d %b %Y %H:%M UTC", time.gmtime(ts))
 
 
+# Optional Telegram Premium (custom) diamond. Set DIAMOND_EMOJI_ID on the server to use it; without it
+# the normal 💎 emoji is used. Custom emoji only work if the bot owner has Telegram Premium.
+DIAMOND_ID = os.environ.get("DIAMOND_EMOJI_ID", "").strip()
+DIAMOND = f'<tg-emoji emoji-id="{DIAMOND_ID}">💎</tg-emoji>' if DIAMOND_ID else "💎"
+
+
+def plan_button(text, callback_data):
+    """Green button with a diamond. Needs python-telegram-bot 22.7+ for the colour and the custom icon;
+    older versions fall back to a plain button with a normal 💎 in the label."""
+    attempts = []
+    if DIAMOND_ID:
+        attempts.append(dict(icon_custom_emoji_id=DIAMOND_ID, style="success"))
+    attempts += [dict(style="success"), {}]
+    for extra in attempts:
+        try:
+            label = text if "icon_custom_emoji_id" in extra else f"💎 {text}"
+            return Btn(label, callback_data=callback_data, **extra)
+        except TypeError:
+            continue
+
+
 def plan_lines(pid):
     p = PLANS[pid]
     gb = f"{p['storage'] // MB} MB"
-    week = f"{fmt_tokens(p['week'])} tokens / rolling week" if p["week"] else "No weekly token limit"
+    week = (f"<b>{fmt_tokens(p['week'])} tokens / rolling week</b>" if p["week"]
+            else "<b>No weekly token limit</b>")
     lines = [f"{p['projects']} projects · {gb} total storage", "Chat + Agent modes · ZIP downloads",
              f"{week} · {fmt_tokens(p['month'])} / rolling 30 days",
              f"Agent: {p['tasks']} task{'s' if p['tasks'] > 1 else ''} / day · up to {p['steps']} steps and "
@@ -1446,12 +1468,12 @@ def plan_lines(pid):
     if pid == "free":
         lines += ["Image upload: paid plans only", "Web search &amp; voice notes: Premium &amp; up"]
     elif pid == "ultra":
-        lines += ["Upload &amp; import .zip projects (up to 20 MB)", "Unlimited image uploads",
-                  "Live web search &amp; fetch", "Voice-note transcription"]
+        lines += ["Upload &amp; import .zip projects (up to 20 MB)", "<b>Unlimited image uploads</b>",
+                  "Live web search &amp; fetch", "<b>Voice-note transcription</b>"]
     else:
         lines += ["Upload &amp; import .zip projects (up to 20 MB)", f"{p['images']} image uploads / day"]
         if pid == "premium":
-            lines += ["Live web search &amp; fetch", "Voice-note transcription"]
+            lines += ["Live web search &amp; fetch", "<b>Voice-note transcription</b>"]
     return "\n".join(lines)
 
 
@@ -1461,16 +1483,19 @@ def view_plans(uid):
     for pid, p in PLANS.items():
         price = f"${p['price']} / {PLAN_DAYS} days" if p["price"] else "Free"
         tag = " · <i>current</i>" if pid == mine and uid != ADMIN_ID else ""
-        blocks.append(f"<b>{p['name']}</b> — {price}{tag}\n{plan_lines(pid)}")
-    text = ("💎 <b>Subscriptions</b>\nChoose the space that fits your projects.\n\n" + "\n\n".join(blocks)
-            + f"\n\nPaid plans expire after {PLAN_DAYS} days unless renewed. "
+        icon = f"{DIAMOND} " if p["price"] else ""
+        # <blockquote> is the highlighted box with the coloured bar; its colour is set by Telegram
+        # (the bot's profile colour), not by the code.
+        blocks.append(f"{icon}<b>{p['name']}</b> — {price}{tag}\n<blockquote>{plan_lines(pid)}</blockquote>")
+    text = (f"{DIAMOND} <b>Subscriptions</b>\nChoose the space that fits your projects.\n\n" + "\n".join(blocks)
+            + f"\nPaid plans expire after {PLAN_DAYS} days unless renewed. "
               "Existing projects are never deleted on expiry.\n"
-              "Pay in USDT (BEP-20). Exact amounts are credited automatically.")
+              "<i>Pay in USDT (BEP-20). Exact amounts are credited automatically.</i>")
     rows = []
     for pid, p in PLANS.items():      # buy buttons for everyone, the owner included (so payments can be tested)
         if p["price"]:
             verb = "Renew" if pid == mine and uid != ADMIN_ID else "Get"
-            rows.append([Btn(f"{verb} {p['name']} · ${p['price']}", callback_data=f"buy:{pid}")])
+            rows.append([plan_button(f"{verb} {p['name']} · ${p['price']}", f"buy:{pid}")])
     rows.append([Btn("📊 My usage", callback_data="usage"), Btn("⬅️ Back", callback_data="panel")])
     return text, Markup(rows)
 
