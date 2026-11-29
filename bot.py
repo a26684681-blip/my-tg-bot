@@ -1437,8 +1437,11 @@ def date_str(ts):
 
 # Premium (custom) emoji slots. The owner sets them from the bot: /start -> ✨ Emojis -> send the emoji.
 # Until a slot is set, the normal emoji is used. slot -> (normal emoji, label in the menu)
-EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans)"), "usage": ("📊", "usage button"),
-               "back": ("⬅️", "back button")}
+EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": ("📊", "My account"),
+               "back": ("⬅️", "Back (all menus)"), "chat": ("💬", "Chat"), "agent": ("🤖", "Agent"),
+               "projects": ("📁", "My projects"), "sites": ("🌐", "Sites"), "zip": ("📦", "Download ZIP"),
+               "newchat": ("🆕", "New chat"), "stop": ("🛑", "Stop"), "help": ("❓", "Help"),
+               "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis")}
 
 
 def emoji_id(slot):
@@ -1487,11 +1490,17 @@ def plan_lines(pid):
 
 
 # Texts the owner can change from inside Telegram with /setmsg (key -> max length). HTML is allowed.
-MSG_KEYS = {"plans_intro": 500, "plans_footer": 500,
+MSG_KEYS = {"panel_tagline": 150, "panel_features": 450, "plans_intro": 500, "plans_footer": 500,
             "plan_free": 600, "plan_pro": 600, "plan_premium": 600, "plan_ultra": 600}
 
 
 def default_msg(key):
+    if key == "panel_tagline":
+        return "Chat, build and publish, all in one bot."
+    if key == "panel_features":
+        return (f"{emoji_html('chat')} <b>Chat</b> — explore, learn, and solve problems.\n"
+                f"{emoji_html('agent')} <b>Agent</b> — build and edit real project files.\n"
+                f"{emoji_html('zip')} <b>Export</b> — take your work with you as a ZIP.")
     if key == "plans_intro":
         return "Choose the space that fits your projects."
     if key == "plans_footer":
@@ -1544,8 +1553,8 @@ def view_usage(uid):
         if p["images"] != 0:
             total = p["images"] if p["images"] is not None else "no limit"
             lines.append(f"Image uploads and pictures, 24 h: {used(uid, 'image', DAY)} of {total}")
-    return "\n".join(lines), Markup([[Btn("💎 Subscriptions", callback_data="plans")],
-                                     [Btn("⬅️ Back", callback_data="panel")]])
+    return "\n".join(lines), Markup([[emoji_button("diamond", "Subscriptions", "plans")],
+                                     [emoji_button("back", "Back", "panel")]])
 
 
 def view_order(order, replaces=None):
@@ -1799,31 +1808,104 @@ async def cmd_paysupport(update, context):
 
 
 # ---------- control panel ----------
-def panel(uid):
+WEBSITE_URL = os.environ.get("WEBSITE_URL", "").strip()   # optional: adds a green "Website" button
+
+
+def url_button(text, url):
+    try:
+        return Btn(text, url=url, style="success")
+    except TypeError:      # python-telegram-bot older than 22.7: no button colours
+        return Btn(text, url=url)
+
+
+def panel(uid, name="", notice=""):
+    """The main menu (also the welcome message). Kept short: when a welcome video is set, this text is
+    the video's caption, which Telegram limits to 1024 characters."""
     st = get_state(uid)
     p = st["project"]
     files, size = project_stats(uid, p) if p else (0, 0)
-    sites = db.fetchone("SELECT COUNT(*) FROM sites WHERE chat_id=?", (uid,))[0]
-    text = ("<b>🛠 Control panel</b>\n\n"
-            f"Plan: <b>{plan_of(uid)['name']}</b>\n"
-            f"Mode: <b>{'🤖 Agent' if st['mode'] == 'brain' else '💬 Chat'}</b>\n"
-            f"Project: <b>{p or 'none'}</b>" + (f" · {files} files, {size / 1024:.0f} KB" if p else "") + "\n"
-            f"Published sites: <b>{sites}</b>\n"
-            f"Status: {'⏳ working' if uid in current else '🟢 idle'}")
-    rows = [
-        [Btn("💬 Chat", callback_data="mode:chat"), Btn("🤖 Agent", callback_data="mode:brain")],
-        [Btn("📁 Projects", callback_data="projects"), Btn("🌐 Sites", callback_data="sites")],
-        [Btn("💎 Subscriptions", callback_data="plans"), Btn("📊 Usage", callback_data="usage")],
-        [Btn("📦 Download ZIP", callback_data="zip"), Btn("🆕 New chat", callback_data="reset")],
-        [Btn("🛑 Stop", callback_data="stop"), Btn("🔄 Refresh", callback_data="panel")]]
+    mode = f"{emoji_html('agent')} Agent" if st["mode"] == "brain" else f"{emoji_html('chat')} Chat"
+    working = " · ⏳ working" if uid in current else ""
+    text = ((f"{notice}\n\n" if notice else "")
+            + f"✨ <b>{esc(BOT_NAME)}</b>\n<i>{msg('panel_tagline')}</i>\n\n"
+              f"Welcome{', ' + esc(name) if name else ''}. What are we working on today?\n\n"
+              f"<blockquote>{msg('panel_features')}</blockquote>\n\n"
+              f"Mode: <b>{mode}</b> · Plan: <b>{plan_of(uid)['name']}</b>{working}\n"
+              f"Project: <b>{esc(p) if p else 'none'}</b>"
+            + (f" · {files} files, {size / 1024:.0f} KB" if p else "")
+            + "\n\n<i>Choose where to begin.</i>")
+    rows = [[emoji_button("chat", "Start chatting", "mode:chat", green=True)]]
+    if WEBSITE_URL:
+        rows.append([url_button("Website", WEBSITE_URL)])
+    rows += [[emoji_button("agent", "Agent mode", "mode:brain"), emoji_button("projects", "My projects", "projects")],
+             [emoji_button("usage", "My account", "usage"), emoji_button("diamond", "Subscriptions", "plans")],
+             [emoji_button("zip", "Download ZIP", "zip"), emoji_button("stop", "Stop", "stop")],
+             [emoji_button("newchat", "New chat", "reset"), emoji_button("help", "Help & commands", "help")]]
     if uid == ADMIN_ID:
-        ms = model_order(brain=st["mode"] == "brain")
-        text += (f"\nModel: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}"
-                 f"\nPublic URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}"
-                 f"\nPayments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'} · /stats")
-        rows.append([Btn("🧩 Model (all users)", callback_data="models"),
-                     Btn("✨ Emojis", callback_data="emojis")])
+        rows.append([emoji_button("admin", "Admin", "admin")])
     return text, Markup(rows)
+
+
+def welcome_media():
+    """(kind, file_id) of the welcome video/GIF the owner set, or None."""
+    kind, _, fid = (get_setting("welcome_media") or "").partition(":")
+    return (kind, fid) if kind in ("video", "animation") and fid else None
+
+
+async def send_panel(message, uid, name="", notice=""):
+    """Sends the main menu as a new message, with the welcome video on top when one is set."""
+    text, markup = panel(uid, name, notice)
+    media = welcome_media()
+    if media:
+        kind, fid = media
+        try:
+            send = message.reply_animation if kind == "animation" else message.reply_video
+            return await send(fid, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        except TelegramError as e:      # e.g. caption too long: the text-only menu still works
+            log.warning("welcome video failed, sending the menu as text: %s", e)
+    return await message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
+                                    link_preview_options=NO_PREVIEW)
+
+
+async def show_panel(q, uid, notice=""):
+    """Shows the main menu in place of the message whose button was tapped."""
+    m, name = q.message, q.from_user.first_name or ""
+    on_video = not m.text                      # the welcome video message has a caption, not text
+    if bool(welcome_media()) == on_video:      # same kind of message: edit it in place
+        text, markup = panel(uid, name, notice)
+        try:
+            if on_video:
+                await m.edit_caption(caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+            else:
+                await m.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
+                                  link_preview_options=NO_PREVIEW)
+            return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            log.warning("menu edit failed, sending a new one: %s", e)
+    await send_panel(m, uid, name, notice)     # text <-> video can't be edited into each other
+    try:
+        await m.delete()
+    except TelegramError:
+        pass
+
+
+def view_admin(uid):
+    ms = model_order(brain=get_state(uid)["mode"] == "brain")
+    media = welcome_media()
+    text = ("🛠 <b>Admin</b>\n\n"
+            f"Model: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}\n"
+            f"Public URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}\n"
+            f"Payments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'}\n"
+            f"Welcome video: {'✅ ' + media[0] if media else 'none'}\n\n"
+            "/stats · /setmsg (edit texts)")
+    video = [Btn("🎬 Set welcome video", callback_data="video:set")]
+    if media:
+        video.append(Btn("🗑 Remove", callback_data="video:off"))
+    return text, Markup([[emoji_button("model", "Model (all users)", "models"),
+                          emoji_button("emojis", "Emojis", "emojis")],
+                         video, [emoji_button("back", "Back", "panel")]])
 
 
 def view_emojis():
@@ -1832,11 +1914,11 @@ def view_emojis():
         state = "✅ Premium" if emoji_id(slot) else "normal"
         rows.append([Btn(f"{default} Set {label} · {state}", callback_data=f"emoji:set:{slot}"),
                      Btn("↩️", callback_data=f"emoji:reset:{slot}")])
-    rows.append([Btn("⬅️ Back", callback_data="panel")])
+    rows.append([emoji_button("back", "Back", "admin")])
     return ("✨ <b>Premium emojis</b>\nTap a slot, then send me one message with the Premium emoji you want "
             "there (you need Telegram Premium to send one). ↩️ goes back to the normal emoji.\n\n"
-            "They show in the plans menu: the diamond on each paid plan and its buy button, plus the usage "
-            "and back buttons."), Markup(rows)
+            "They show on the control panel buttons, the Back buttons of every menu, and in the plans menu "
+            "(the diamond on each paid plan and its buy button)."), Markup(rows)
 
 
 async def save_emoji(update, slot, eid):
@@ -1865,7 +1947,8 @@ def view_projects(uid):
     st, names = get_state(uid), list_projects(uid)
     rows = [[Btn(("✅ " if n == st["project"] else "") + f"📂 {n}", callback_data=f"proj:open:{n}"),
              Btn("🗑", callback_data=f"proj:del:{n}")] for n in names[:100]]
-    rows += [[Btn("➕ New project", callback_data="proj:new")], [Btn("⬅️ Back", callback_data="panel")]]
+    rows += [[Btn("➕ New project", callback_data="proj:new"), emoji_button("sites", "Sites", "sites")],
+             [emoji_button("back", "Back", "panel")]]
     return ("📁 <b>Projects</b>\nTap to open (switches to Agent), 🗑 to delete." if names
             else "📁 <b>Projects</b>\nNo projects yet."), Markup(rows)
 
@@ -1877,7 +1960,7 @@ def view_sites(uid):
         link = (Btn(f"🌐 {project}", url=f"{base}/s/{slug}/") if base
                 else Btn(f"🌐 {project}", callback_data="noop"))
         kb.append([link, Btn("🗑 Take down", callback_data=f"site:off:{slug}")])
-    kb.append([Btn("⬅️ Back", callback_data="panel")])
+    kb.append([emoji_button("back", "Back", "panel")])
     return ("🌐 <b>Published sites</b>\nTap a name to open it." if rows_db
             else "🌐 <b>Published sites</b>\nNothing published yet. Use 🤖 Agent and ask for a website."), Markup(kb)
 
@@ -1887,11 +1970,19 @@ def view_models():
     rows = [[Btn(("✅ " if m == cur else "") + m, callback_data=f"model:{i}")] for i, m in enumerate(MODELS)]
     rows.append([Btn(("✅ " if cur not in MODELS else "") + "Auto (list order, falls back on errors)",
                      callback_data="model:auto")])
-    rows.append([Btn("⬅️ Back", callback_data="panel")])
+    rows.append([emoji_button("back", "Back", "admin")])
     return "🤖 <b>Model</b>\nThe picked model is tried first. Gemma can't use Agent tools.", Markup(rows)
 
 
 async def show(q, text, markup=None):
+    if not q.message.text:      # the welcome video message has no text to edit: replace it
+        try:
+            await q.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
+                                       link_preview_options=NO_PREVIEW)
+            await q.message.delete()
+        except TelegramError as e:
+            log.warning("menu replace failed: %s", e)
+        return
     try:
         await q.edit_message_text(text, reply_markup=markup, parse_mode=ParseMode.HTML,
                                   link_preview_options=NO_PREVIEW)
@@ -1935,28 +2026,38 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("awaiting_new", None)
     context.user_data.pop("await_tx", None)
     context.user_data.pop("await_emoji", None)
+    context.user_data.pop("await_video", None)
     if d == "panel":
-        await show(q, *panel(uid))
+        await show_panel(q, uid)
     elif d == "noop":
         return
     elif d == "mode:chat":
         set_state(uid, mode="chat")
-        await show(q, *panel(uid))
+        await show_panel(q, uid)
     elif d == "mode:brain":
         name, problem = ensure_brain_project(uid)
         if problem:
             await q.message.reply_text(problem + " Open one from /projects.")
             return
         set_state(uid, mode="brain")
-        await show(q, *panel(uid))
+        await show_panel(q, uid)
     elif d == "reset":
         reset_history(uid)
-        text, markup = panel(uid)
-        await show(q, "🧹 History cleared for this mode. Project files are untouched.\n\n" + text, markup)
+        await show_panel(q, uid, "🧹 History cleared for this mode. Project files are untouched.")
     elif d == "stop":
         stopped = stop_current(uid)
-        text, markup = panel(uid)
-        await show(q, ("🛑 Stopping…\n\n" if stopped else "Nothing is running.\n\n") + text, markup)
+        await show_panel(q, uid, "🛑 Stopping…" if stopped else "Nothing is running.")
+    elif d == "help":
+        await show(q, HELP, Markup([[emoji_button("back", "Back", "panel")]]))
+    elif d == "admin" and uid == ADMIN_ID:
+        await show(q, *view_admin(uid))
+    elif d == "video:set" and uid == ADMIN_ID:
+        context.user_data["await_video"] = True
+        await show(q, "🎬 Send me ONE video or GIF to show on top of the main menu. A short, silent clip "
+                      "works best.", Markup([[Btn("⬅️ Cancel", callback_data="admin")]]))
+    elif d == "video:off" and uid == ADMIN_ID:
+        set_setting("welcome_media", None)
+        await show(q, *view_admin(uid))
     elif d == "zip":
         await send_zip(q.message, uid)
     elif d == "projects":
@@ -2085,6 +2186,7 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("await_tx", None)
         context.user_data.pop("awaiting_new", None)
         context.user_data.pop("await_emoji", None)
+        context.user_data.pop("await_video", None)
     if user.id != ADMIN_ID and is_banned(user.id):
         if update.callback_query:
             await update.callback_query.answer("Access blocked.", show_alert=True)
@@ -2092,8 +2194,7 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_start(update, context):
-    text, markup = panel(update.effective_user.id)
-    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+    await send_panel(update.message, update.effective_user.id, update.effective_user.first_name or "")
 
 
 async def cmd_help(update, context):
@@ -2280,6 +2381,19 @@ async def on_document(update, context):
     await update.message.reply_text(f"✅ Imported {count} files as project '{name}' (Agent mode).")
 
 
+async def on_video(update, context):
+    """Owner: the video/GIF sent after tapping "Set welcome video" becomes the main menu's header.
+    Anyone else: videos are ignored, and a GIF still goes to the .zip handler like before."""
+    uid, m = update.effective_user.id, update.message
+    if uid == ADMIN_ID and context.user_data.pop("await_video", None):
+        media = m.animation or m.video
+        set_setting("welcome_media", f"{'animation' if m.animation else 'video'}:{media.file_id}")
+        await m.reply_text("✅ Saved. This is how the main menu looks now:")
+        await send_panel(m, uid, update.effective_user.first_name or "")
+    elif m.animation:
+        await on_document(update, context)
+
+
 STOP_WORDS = {"stop", "stop it", "stop!", "halt", "cancel"}
 
 
@@ -2397,6 +2511,7 @@ def main():
                       ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
                       ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
         app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.VIDEO | filters.ANIMATION), on_video))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.Document.ALL, on_document))
