@@ -1,1 +1,5 @@
-telethon
+python-telegram-bot>=22,<23
+google-genai>=2,<4
+flask>=3,<4
+python-dotenv>=1,<2
+psycopg[binary]>=3.2,<4
