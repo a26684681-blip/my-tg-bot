@@ -1808,16 +1808,6 @@ async def cmd_paysupport(update, context):
 
 
 # ---------- control panel ----------
-WEBSITE_URL = os.environ.get("WEBSITE_URL", "").strip()   # optional: adds a green "Website" button
-
-
-def url_button(text, url):
-    try:
-        return Btn(text, url=url, style="success")
-    except TypeError:      # python-telegram-bot older than 22.7: no button colours
-        return Btn(text, url=url)
-
-
 def panel(uid, name="", notice=""):
     """The main menu (also the welcome message). Kept short: when a welcome video is set, this text is
     the video's caption, which Telegram limits to 1024 characters."""
@@ -1835,8 +1825,6 @@ def panel(uid, name="", notice=""):
             + (f" · {files} files, {size / 1024:.0f} KB" if p else "")
             + "\n\n<i>Choose where to begin.</i>")
     rows = [[emoji_button("chat", "Start chatting", "mode:chat", green=True)]]
-    if WEBSITE_URL:
-        rows.append([url_button("Website", WEBSITE_URL)])
     rows += [[emoji_button("agent", "Agent mode", "mode:brain"), emoji_button("projects", "My projects", "projects")],
              [emoji_button("usage", "My account", "usage"), emoji_button("diamond", "Subscriptions", "plans")],
              [emoji_button("zip", "Download ZIP", "zip"), emoji_button("stop", "Stop", "stop")],
