@@ -1435,25 +1435,34 @@ def date_str(ts):
     return time.strftime("%d %b %Y %H:%M UTC", time.gmtime(ts))
 
 
-# Optional Telegram Premium (custom) diamond. Set DIAMOND_EMOJI_ID on the server to use it; without it
-# the normal 💎 emoji is used. Custom emoji only work if the bot owner has Telegram Premium.
-DIAMOND_ID = os.environ.get("DIAMOND_EMOJI_ID", "").strip()
-DIAMOND = f'<tg-emoji emoji-id="{DIAMOND_ID}">💎</tg-emoji>' if DIAMOND_ID else "💎"
+# Premium (custom) emoji slots. The owner sets them from the bot: /start -> ✨ Emojis -> send the emoji.
+# Until a slot is set, the normal emoji is used. slot -> (normal emoji, label in the menu)
+EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans)"), "usage": ("📊", "usage button"),
+               "back": ("⬅️", "back button")}
 
 
-def plan_button(text, callback_data):
-    """Green button with a diamond. Needs python-telegram-bot 22.7+ for the colour and the custom icon;
-    older versions fall back to a plain button with a normal 💎 in the label."""
-    attempts = []
-    if DIAMOND_ID:
-        attempts.append(dict(icon_custom_emoji_id=DIAMOND_ID, style="success"))
-    attempts += [dict(style="success"), {}]
-    for extra in attempts:
-        try:
-            label = text if "icon_custom_emoji_id" in extra else f"💎 {text}"
-            return Btn(label, callback_data=callback_data, **extra)
-        except TypeError:
-            continue
+def emoji_id(slot):
+    return get_setting("emoji:" + slot) or ""
+
+
+def emoji_html(slot):
+    """The emoji for use inside message text."""
+    eid, default = emoji_id(slot), EMOJI_SLOTS[slot][0]
+    return f'<tg-emoji emoji-id="{eid}">{default}</tg-emoji>' if eid else default
+
+
+def emoji_button(slot, text, callback_data, green=False):
+    """Button with the slot's emoji (custom icon if set). Needs python-telegram-bot 22.7+ for the custom
+    icon and the green colour; older versions fall back to a plain button with the normal emoji."""
+    eid, default = emoji_id(slot), EMOJI_SLOTS[slot][0]
+    attempts = [(text, dict(icon_custom_emoji_id=eid))] if eid else []
+    attempts.append((f"{default} {text}", {}))
+    for label, extra in attempts:
+        for colour in ([dict(style="success")] if green else []) + [{}]:
+            try:
+                return Btn(label, callback_data=callback_data, **extra, **colour)
+            except TypeError:
+                continue
 
 
 def plan_lines(pid):
@@ -1477,26 +1486,44 @@ def plan_lines(pid):
     return "\n".join(lines)
 
 
+# Texts the owner can change from inside Telegram with /setmsg (key -> max length). HTML is allowed.
+MSG_KEYS = {"plans_intro": 500, "plans_footer": 500,
+            "plan_free": 600, "plan_pro": 600, "plan_premium": 600, "plan_ultra": 600}
+
+
+def default_msg(key):
+    if key == "plans_intro":
+        return "Choose the space that fits your projects."
+    if key == "plans_footer":
+        return (f"Paid plans expire after {PLAN_DAYS} days unless renewed. "
+                "Existing projects are never deleted on expiry.\n"
+                "<i>Pay in USDT (BEP-20). Exact amounts are credited automatically.</i>")
+    return plan_lines(key[len("plan_"):])
+
+
+def msg(key):
+    """The owner's custom text for this key, or the built-in default."""
+    return get_setting("msg:" + key) or default_msg(key)
+
+
 def view_plans(uid):
     mine = plan_id(uid)
     blocks = []
     for pid, p in PLANS.items():
         price = f"${p['price']} / {PLAN_DAYS} days" if p["price"] else "Free"
         tag = " · <i>current</i>" if pid == mine and uid != ADMIN_ID else ""
-        icon = f"{DIAMOND} " if p["price"] else ""
+        icon = f"{emoji_html('diamond')} " if p["price"] else ""
         # <blockquote> is the highlighted box with the coloured bar; its colour is set by Telegram
         # (the bot's profile colour), not by the code.
-        blocks.append(f"{icon}<b>{p['name']}</b> — {price}{tag}\n<blockquote>{plan_lines(pid)}</blockquote>")
-    text = (f"{DIAMOND} <b>Subscriptions</b>\nChoose the space that fits your projects.\n\n" + "\n".join(blocks)
-            + f"\nPaid plans expire after {PLAN_DAYS} days unless renewed. "
-              "Existing projects are never deleted on expiry.\n"
-              "<i>Pay in USDT (BEP-20). Exact amounts are credited automatically.</i>")
+        blocks.append(f"{icon}<b>{p['name']}</b> — {price}{tag}\n<blockquote>{msg('plan_' + pid)}</blockquote>")
+    text = (f"{emoji_html('diamond')} <b>Subscriptions</b>\n{msg('plans_intro')}\n\n" + "\n".join(blocks)
+            + "\n" + msg("plans_footer"))
     rows = []
     for pid, p in PLANS.items():      # buy buttons for everyone, the owner included (so payments can be tested)
         if p["price"]:
             verb = "Renew" if pid == mine and uid != ADMIN_ID else "Get"
-            rows.append([plan_button(f"{verb} {p['name']} · ${p['price']}", f"buy:{pid}")])
-    rows.append([Btn("📊 My usage", callback_data="usage"), Btn("⬅️ Back", callback_data="panel")])
+            rows.append([emoji_button("diamond", f"{verb} {p['name']} · ${p['price']}", f"buy:{pid}", green=True)])
+    rows.append([emoji_button("usage", "My usage", "usage"), emoji_button("back", "Back", "panel")])
     return text, Markup(rows)
 
 
@@ -1615,7 +1642,8 @@ async def cmd_stats(update, context):
         f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
         f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
         "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
-        "/ban <user_id> · /unban <user_id>\n/allsites · /takedown <slug>")
+        "/ban <user_id> · /unban <user_id>\n/allsites · /takedown <slug>\n"
+        "/setmsg · /getmsg · /resetmsg — edit the plans texts")
 
 
 @owner_only
@@ -1699,6 +1727,58 @@ async def cmd_takedown(update, context):
     await update.message.reply_text("Taken down." if n else "Usage: /takedown <slug> (see /allsites)")
 
 
+def msg_help():
+    rows = [f"• {k} — {'✏️ custom' if get_setting('msg:' + k) else 'default'}" for k in MSG_KEYS]
+    return ("Editable texts:\n" + "\n".join(rows) + "\n\n"
+            "/getmsg <key> — show the current text (copy it, edit it)\n"
+            "/setmsg <key> <new text> — change it (HTML allowed: <b>bold</b>, <i>italic</i>, <code>code</code>; "
+            "line breaks are kept)\n"
+            "/resetmsg <key|all> — back to the default")
+
+
+@owner_only
+async def cmd_setmsg(update, context):
+    parts = (update.message.text or "").split(None, 2)      # split() would lose the line breaks
+    key = parts[1].lower() if len(parts) > 1 else ""
+    if key not in MSG_KEYS or len(parts) < 3:
+        await update.message.reply_text(msg_help())
+        return
+    text = parts[2].strip()
+    if len(text) > MSG_KEYS[key]:
+        await update.message.reply_text(f"Too long: {len(text)} characters, the limit for {key} is {MSG_KEYS[key]}.")
+        return
+    try:      # show it exactly as users will see it; if Telegram rejects the HTML, nothing is saved
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+    except BadRequest as e:
+        await update.message.reply_text(f"Not saved: Telegram can't display that ({e}). Check the HTML tags.")
+        return
+    set_setting("msg:" + key, text)
+    await update.message.reply_text(f"✅ Saved {key}. Open /plans to see it.")
+
+
+@owner_only
+async def cmd_getmsg(update, context):
+    key = context.args[0].lower() if context.args else ""
+    if key not in MSG_KEYS:
+        await update.message.reply_text(msg_help())
+        return
+    await update.message.reply_text(msg(key))      # plain text, so the tags show and can be copied
+
+
+@owner_only
+async def cmd_resetmsg(update, context):
+    key = context.args[0].lower() if context.args else ""
+    if key == "all":
+        for k in MSG_KEYS:
+            set_setting("msg:" + k, None)
+        await update.message.reply_text("✅ All texts are back to the defaults.")
+    elif key in MSG_KEYS:
+        set_setting("msg:" + key, None)
+        await update.message.reply_text(f"✅ {key} is back to the default.")
+    else:
+        await update.message.reply_text(msg_help())
+
+
 async def cmd_plans(update, context):
     text, markup = view_plans(update.effective_user.id)
     await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
@@ -1741,8 +1821,44 @@ def panel(uid):
         text += (f"\nModel: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}"
                  f"\nPublic URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}"
                  f"\nPayments: {'✅ on' if PAY_ADDRESS else '⚠️ off — add PAY_ADDRESS'} · /stats")
-        rows.append([Btn("🧩 Model (all users)", callback_data="models")])
+        rows.append([Btn("🧩 Model (all users)", callback_data="models"),
+                     Btn("✨ Emojis", callback_data="emojis")])
     return text, Markup(rows)
+
+
+def view_emojis():
+    rows = []
+    for slot, (default, label) in EMOJI_SLOTS.items():
+        state = "✅ Premium" if emoji_id(slot) else "normal"
+        rows.append([Btn(f"{default} Set {label} · {state}", callback_data=f"emoji:set:{slot}"),
+                     Btn("↩️", callback_data=f"emoji:reset:{slot}")])
+    rows.append([Btn("⬅️ Back", callback_data="panel")])
+    return ("✨ <b>Premium emojis</b>\nTap a slot, then send me one message with the Premium emoji you want "
+            "there (you need Telegram Premium to send one). ↩️ goes back to the normal emoji.\n\n"
+            "They show in the plans menu: the diamond on each paid plan and its buy button, plus the usage "
+            "and back buttons."), Markup(rows)
+
+
+async def save_emoji(update, slot, eid):
+    """Tries the emoji exactly as users will see it; saves it only if Telegram accepts it."""
+    default = EMOJI_SLOTS[slot][0]
+    try:
+        test = Btn("Test", callback_data="noop", icon_custom_emoji_id=eid)
+    except TypeError:
+        await update.message.reply_text("Not saved: update python-telegram-bot to 22.7 or newer "
+                                        "(pip install -U python-telegram-bot), then try again.")
+        return
+    try:
+        await update.message.reply_text(f'<tg-emoji emoji-id="{eid}">{default}</tg-emoji> Preview',
+                                        parse_mode=ParseMode.HTML, reply_markup=Markup([[test]]))
+    except TelegramError as e:
+        await update.message.reply_text(f"Not saved: Telegram rejected that emoji ({e}). Custom emoji need "
+                                        "Telegram Premium on the bot owner's account.")
+        return
+    set_setting("emoji:" + slot, eid)
+    text, markup = view_emojis()
+    await update.message.reply_text("✅ Saved. Open /plans to see it.\n\n" + text, reply_markup=markup,
+                                    parse_mode=ParseMode.HTML)
 
 
 def view_projects(uid):
@@ -1818,6 +1934,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     d = q.data
     context.user_data.pop("awaiting_new", None)
     context.user_data.pop("await_tx", None)
+    context.user_data.pop("await_emoji", None)
     if d == "panel":
         await show(q, *panel(uid))
     elif d == "noop":
@@ -1891,6 +2008,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_text(f"Order #{arg} rejected.")
         elif action == "site":
             await q.message.reply_text("Taken down." if unpublish_any(arg) else "Already offline.")
+    elif d == "emojis" and uid == ADMIN_ID:
+        await show(q, *view_emojis())
+    elif d.startswith("emoji:") and uid == ADMIN_ID:
+        _, action, slot = d.split(":", 2)
+        if slot not in EMOJI_SLOTS:
+            return
+        if action == "set":
+            context.user_data["await_emoji"] = slot
+            await show(q, f"✨ Send me ONE message with the Premium emoji for the {EMOJI_SLOTS[slot][1]}.",
+                       Markup([[Btn("⬅️ Cancel", callback_data="emojis")]]))
+        else:
+            set_setting("emoji:" + slot, None)
+            await show(q, *view_emojis())
     elif d == "models" and uid == ADMIN_ID:
         await show(q, *view_models())
     elif d.startswith("model:") and uid == ADMIN_ID:
@@ -1954,6 +2084,7 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message and (update.message.text or "").startswith("/"):
         context.user_data.pop("await_tx", None)
         context.user_data.pop("awaiting_new", None)
+        context.user_data.pop("await_emoji", None)
     if user.id != ADMIN_ID and is_banned(user.id):
         if update.callback_query:
             await update.callback_query.answer("Access blocked.", show_alert=True)
@@ -2157,6 +2288,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
     uid = update.effective_user.id
+    slot = context.user_data.pop("await_emoji", None)
+    if slot and uid == ADMIN_ID:
+        ids = [e.custom_emoji_id for e in (update.message.entities or []) if e.type == "custom_emoji"]
+        if ids:
+            await save_emoji(update, slot, ids[0])
+        else:
+            await update.message.reply_text("I didn't find a Premium emoji in that message. Open ✨ Emojis "
+                                            "from /start and try again.")
+        return
     oid = context.user_data.pop("await_tx", None)
     if oid is None and re.fullmatch(r"\s*(https://bscscan\.com/tx/)?0x[0-9a-fA-F]{64}\s*", text):
         order = open_order(uid)        # a pasted hash counts even without tapping the button
@@ -2254,7 +2394,8 @@ def main():
                       ("search", cmd_search), ("image", cmd_image),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
-                      ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown)):
+                      ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
+                      ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
         app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, on_voice))
