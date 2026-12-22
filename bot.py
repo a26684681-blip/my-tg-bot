@@ -1,12 +1,12 @@
-"""Public Telegram AI bot: chat + Agent (builds and publishes websites), subscriptions paid in USDT (BEP-20).
+"""Public Telegram AI bot: chat + Agent (builds project files), subscriptions paid with Stars, TON or USDT (BEP-20).
 
 Env: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, ADMIN_CHAT_ID (required; the owner)
      PAY_ADDRESS (your BEP-20 wallet; payments are off without it) · SUPPORT_HANDLE · BOT_NAME · BSC_RPC_URLS
-     DATABASE_URL (Postgres, optional) · PUBLIC_URL (or RAILWAY_PUBLIC_DOMAIN) · GEMINI_MODELS
+     DATABASE_URL (Postgres, optional) · GEMINI_MODELS · TON_ADDRESS · WELCOME_DISCOUNT · WELCOME_HOURS
      SYSTEM_PROMPT · GEMINI_RPM · GEMINI_CONCURRENCY · WORKERS
 """
 import os, io, re, json, time, random, zipfile, threading, logging, asyncio, secrets, string
-import urllib.request, zlib
+import urllib.request, urllib.parse, zlib
 from contextlib import contextmanager
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +22,7 @@ from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, M
                           CallbackQueryHandler, TypeHandler, PreCheckoutQueryHandler, ContextTypes, filters)
 import google.genai as genai
 from google.genai import types as gt
-from flask import Flask, Response
+from flask import Flask
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -38,10 +38,9 @@ SUPPORT = os.environ.get("SUPPORT_HANDLE", "").strip()
 WORKERS = int(os.environ.get("WORKERS", "16"))       # AI tasks that may run at the same time
 BASE_PROMPT = os.environ.get("SYSTEM_PROMPT", "You are a helpful assistant.")
 MODELS = [m.strip() for m in os.environ.get(
-    "GEMINI_MODELS", "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemma-4-31b").split(",") if m.strip()]
+    "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-31b").split(",") if m.strip()]
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 CHAT_TOKENS = int(os.environ.get("CHAT_TOKENS", "4000"))     # max reply length in chat
-HISTORY = int(os.environ.get("HISTORY", "60"))               # messages remembered per conversation
 GEMINI_RPM = int(os.environ.get("GEMINI_RPM", "12"))
 GEMINI_CONCURRENCY = int(os.environ.get("GEMINI_CONCURRENCY", "4"))
 MAX_FILE = 200_000
@@ -165,6 +164,10 @@ for _stmt in (
     f"CREATE TABLE IF NOT EXISTS orders(id {T_INT} PRIMARY KEY, user_id {T_INT}, plan TEXT, amount {T_INT}, "
     f"created {T_REAL}, expires {T_REAL}, status TEXT, tx TEXT)",
     f"CREATE TABLE IF NOT EXISTS used_tx(tx TEXT PRIMARY KEY, order_id {T_INT})",
+    f"CREATE TABLE IF NOT EXISTS styles(user_id {T_INT} PRIMARY KEY, profile TEXT, n {T_INT} DEFAULT 0, "
+    f"enabled INTEGER DEFAULT 1, updated {T_REAL})",
+    f"CREATE TABLE IF NOT EXISTS referrals(referee {T_INT} PRIMARY KEY, referrer {T_INT}, ts {T_REAL}, rewarded INTEGER DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS referrals_idx ON referrals(referrer)",
     f"CREATE TABLE IF NOT EXISTS ton_orders(id {T_INT} PRIMARY KEY, user_id {T_INT}, plan TEXT, nano {T_INT}, "
     f"comment TEXT, created {T_REAL}, expires {T_REAL}, status TEXT, days {T_INT} DEFAULT 30)",
 ):
@@ -174,6 +177,10 @@ for _t in ("orders", "ton_orders"):     # older databases: add the purchased dur
         db.execute(f"ALTER TABLE {_t} ADD COLUMN {'IF NOT EXISTS ' if db.pg else ''}days {T_INT} DEFAULT 30")
     except Exception:
         pass
+try:    # when the account was created (NULL for accounts that existed before this column): drives the welcome offer
+    db.execute(f"ALTER TABLE accounts ADD COLUMN {'IF NOT EXISTS ' if db.pg else ''}created {T_REAL}")
+except Exception:
+    pass
 db.execute("DELETE FROM usage_log WHERE ts<?", (time.time() - 31 * 86400,))
 db.commit()
 
@@ -258,28 +265,38 @@ def model_order(brain=False):
 MB = 1024 * 1024
 DAY = 86400
 PLANS = {
-    "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=150_000, month=300_000, tasks=1, steps=8, task_tokens=80_000,
-                    zip_import=False, images=0, search=False, voice=False),
-    "pro":     dict(name="Pro", price="9.99", projects=20, storage=200 * MB, week=3_000_000, month=10_000_000, tasks=15, steps=20, task_tokens=300_000,
-                    zip_import=True, images=100, search=False, voice=False),
-    "premium": dict(name="Premium", price="19.99", projects=50, storage=500 * MB, week=None, month=22_000_000, tasks=30, steps=30, task_tokens=500_000,
-                    zip_import=True, images=200, search=True, voice=True),
-    "ultra":   dict(name="Ultra", price="49.99", projects=100, storage=1024 * MB, week=None, month=55_000_000, tasks=60, steps=50, task_tokens=800_000,
-                    zip_import=True, images=None, search=True, voice=True),
+    "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=40_000, month=100_000, tasks=1, steps=6, task_tokens=40_000,
+                    zip_import=False, images=0, search=False, voice=False, memory=10, style=None),
+    "pro":     dict(name="Pro", price="4.99", projects=20, storage=200 * MB, week=600_000, month=1_500_000, tasks=5, steps=15, task_tokens=150_000,
+                    zip_import=True, images=100, search=False, voice=False, memory=50, style=None),
+    "premium": dict(name="Premium", price="9.99", projects=50, storage=500 * MB, week=None, month=3_000_000, tasks=10, steps=25, task_tokens=250_000,
+                    zip_import=True, images=200, search=True, voice=True, memory=80, style=20),
+    "ultra":   dict(name="Ultra", price="24.99", projects=100, storage=1024 * MB, week=None, month=7_000_000, tasks=20, steps=40, task_tokens=400_000,
+                    zip_import=True, images=None, search=True, voice=True, memory=120, style=10),
 }
 # The owner (ADMIN_CHAT_ID) has no limits.
 OWNER_PLAN = dict(name="Owner", price=None, projects=10**9, storage=10**15, week=None, month=None,
                   tasks=None, steps=None, task_tokens=None,
-                  zip_import=True, images=None, search=True, voice=True)
+                  zip_import=True, images=None, search=True, voice=True, memory=120, style=10)
 PLAN_DAYS = 30
 # Durations a plan can be bought for: days -> (label, share of the monthly price). Buying the same plan again
 # adds the time on top (2 x 1 day = 2 days). Edit the shares to change the prices.
 DURATIONS = {1: ("1 day", Decimal("0.12")), 7: ("1 week", Decimal("0.40")), 30: ("1 month", Decimal("1"))}
-# Telegram Stars (currency "XTR"): price of each plan in Stars. Override with STARS_PRO / STARS_PREMIUM / STARS_ULTRA.
-# 0 disables Stars for that plan.
-STARS = {"pro": int(os.environ.get("STARS_PRO", "500")),
-         "premium": int(os.environ.get("STARS_PREMIUM", "1000")),
-         "ultra": int(os.environ.get("STARS_ULTRA", "2500"))}
+# Telegram Stars (currency "XTR"): regular price of each plan for 30 days, in Stars (about the same dollars as the
+# USD price). Override with STARS_PRO / STARS_PREMIUM / STARS_ULTRA. 0 disables Stars for that plan.
+STARS = {"pro": int(os.environ.get("STARS_PRO", "250")),
+         "premium": int(os.environ.get("STARS_PREMIUM", "500")),
+         "ultra": int(os.environ.get("STARS_ULTRA", "1250"))}
+# Offers. Every NEW user gets WELCOME_DISCOUNT % off for WELCOME_HOURS after their first /start; the owner can also run a
+# sale for everybody with /sale <percent> <hours>. The best of the two applies (they don't stack).
+MAX_DISCOUNT = 90
+WELCOME_DISCOUNT = min(MAX_DISCOUNT, int(os.environ.get("WELCOME_DISCOUNT", "50")))
+WELCOME_HOURS = float(os.environ.get("WELCOME_HOURS", "48"))
+# Referrals: the inviter gets REF_REFERRER_DAYS and the new user REF_REFEREE_DAYS of free Pro, paid out when the new
+# user sends a first real message. One inviter earns at most REF_MAX rewards.
+REF_REFERRER_DAYS = int(os.environ.get("REF_REFERRER_DAYS", "3"))
+REF_REFEREE_DAYS = int(os.environ.get("REF_REFEREE_DAYS", "1"))
+REF_MAX = int(os.environ.get("REF_MAX", "30"))
 
 PAY_ADDRESS = os.environ.get("PAY_ADDRESS", "").strip()
 if PAY_ADDRESS and not re.fullmatch(r"0x[0-9a-fA-F]{40}", PAY_ADDRESS):
@@ -302,14 +319,51 @@ def dur_label(days):
     return DURATIONS[days][0] if days in DURATIONS else f"{days} days"
 
 
-def price_usd(plan, days):
-    """USD price of `days` of `plan`, rounded up to cents."""
-    return (Decimal(PLANS[plan]["price"]) * DURATIONS[days][1]).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+def discount(uid=None):
+    """(percent, ends_at) of the best offer this user has right now, or (0, None)."""
+    now, best = time.time(), (0, None)
+    try:
+        pct, until = (get_setting("sale") or "").split(":")
+        if float(until) > now and 0 < int(pct) <= MAX_DISCOUNT:
+            best = (int(pct), float(until))
+    except ValueError:
+        pass
+    if uid and uid != ADMIN_ID and WELCOME_DISCOUNT > best[0]:
+        r = db.fetchone("SELECT created FROM accounts WHERE user_id=?", (uid,))
+        if r and r[0] and r[0] + WELCOME_HOURS * 3600 > now:
+            best = (WELCOME_DISCOUNT, r[0] + WELCOME_HOURS * 3600)
+    return best
 
 
-def stars_price(plan, days):
+def fmt_left(seconds):
+    m = max(1, int(seconds // 60))
+    d, h, m = m // 1440, m % 1440 // 60, m % 60
+    return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m"
+
+
+def offer_banner(uid):
+    pct, end = discount(uid)
+    return f"🔥 <b>{pct}% OFF</b> — offer ends in <b>{fmt_left(end - time.time())}</b>\n" if pct else ""
+
+
+def price_usd(plan, days, uid=None, pct=None):
+    """USD price of `days` of `plan` for this user (offers applied), rounded up to cents. pct=0 gives the regular price."""
+    pct = discount(uid)[0] if pct is None else pct
+    full = Decimal(PLANS[plan]["price"]) * DURATIONS[days][1]
+    return (full * (100 - pct) / 100).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+
+
+def stars_price(plan, days, uid=None, pct=None):
     base = STARS.get(plan, 0)
-    return max(1, int((base * DURATIONS[days][1]).to_integral_value(rounding="ROUND_CEILING"))) if base else 0
+    if not base:
+        return 0
+    pct = discount(uid)[0] if pct is None else pct
+    return max(1, int((Decimal(base) * DURATIONS[days][1] * (100 - pct) / 100).to_integral_value(rounding="ROUND_CEILING")))
+
+
+def stars_ok(plan, days, amount):
+    """An invoice is fine at any price an offer could have produced, so one that outlives its offer can still be paid."""
+    return stars_price(plan, days, pct=MAX_DISCOUNT) <= amount <= stars_price(plan, days, pct=0)
 
 
 def plan_id(uid):
@@ -323,7 +377,7 @@ def plan_of(uid):
 
 def ensure_account(uid):
     with db_lock:
-        db.execute("INSERT INTO accounts(user_id) VALUES(?) ON CONFLICT (user_id) DO NOTHING", (uid,))
+        db.execute("INSERT INTO accounts(user_id, created) VALUES(?,?) ON CONFLICT (user_id) DO NOTHING", (uid, time.time()))
         db.execute("INSERT INTO users(chat_id) VALUES(?) ON CONFLICT (chat_id) DO NOTHING", (uid,))
         db.commit()
 
@@ -360,8 +414,23 @@ def used(uid, kind, seconds):
     return int(r[0])
 
 
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "1000000"))   # tokens per rolling 30 days, ALL users together; 0 = no cap
+
+
+def token_budget():
+    v = get_setting("budget")
+    return int(v) if v and v.isdigit() else TOKEN_BUDGET
+
+
+def global_used():
+    r = db.fetchone("SELECT COALESCE(SUM(amount), 0) FROM usage_log WHERE kind='tokens' AND ts>?", (time.time() - 30 * DAY,))
+    return int(r[0])
+
+
 def token_block(uid):
     """Why this user can't spend more tokens right now, or None."""
+    if uid != ADMIN_ID and token_budget() and global_used() >= token_budget():
+        return "⏳ The bot has used up its AI budget for now. Please try again later."
     p = plan_of(uid)
     for limit, seconds, label in ((p["week"], 7 * DAY, "weekly"), (p["month"], 30 * DAY, "30-day")):
         if limit is not None and used(uid, "tokens", seconds) >= limit:
@@ -384,7 +453,7 @@ def amount_text(units):
 
 def create_order(uid, plan, days=PLAN_DAYS):
     """One open order per user. The amount is unique among all orders of the last 48 h."""
-    price = price_usd(plan, days) if PLANS[plan]["price"] and days in DURATIONS else None
+    price = price_usd(plan, days, uid) if PLANS[plan]["price"] and days in DURATIONS else None
     if not PAY_ADDRESS or not price:
         raise PayError("Payments aren't available right now.")
     now = time.time()
@@ -641,7 +710,7 @@ def make_config(model, system, max_tokens, search=False):
         mode = _thinking_mode.get(model, "level")
         try:
             if mode == "level":
-                kw["thinking_config"] = gt.ThinkingConfig(thinking_level="minimal")
+                kw["thinking_config"] = gt.ThinkingConfig(thinking_level="low" if "3.8" in model else "minimal")
             else:
                 kw["thinking_config"] = gt.ThinkingConfig(thinking_budget=0)
         except Exception:
@@ -820,83 +889,25 @@ async def send_long(update, text):
         await update.message.reply_text(text[i:i + 4000], link_preview_options=NO_PREVIEW)
 
 
-# ---------- Agent: a tool-using agent that builds projects and publishes static websites ----------
+# ---------- Agent: a tool-using agent that builds project files ----------
 BRAIN_MAX_STEPS = int(os.environ.get("BRAIN_MAX_STEPS", "20"))       # model calls per task
-BRAIN_MAX_OUTPUT = int(os.environ.get("BRAIN_MAX_OUTPUT", "16000"))  # max tokens per model call
+BRAIN_MAX_OUTPUT = int(os.environ.get("BRAIN_MAX_OUTPUT", "8000"))  # max tokens per model call
 BRAIN_THINKING = os.environ.get("BRAIN_THINKING", "low")
 BRAIN_MAX_FILES = 200
 BRAIN_READ_CHARS = 40_000
 
-# What the web server may SERVE. Everything else, and every dotfile, is never served (so a project's
-# .env or source code can't leak just because the site is published).
-SITE_TYPES = {
-    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-    ".mjs": "text/javascript; charset=utf-8", ".json": "application/json",
-    ".webmanifest": "application/manifest+json", ".svg": "image/svg+xml",
-    ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
-    ".xml": "application/xml", ".csv": "text/csv; charset=utf-8",
-    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-    ".webp": "image/webp", ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2",
-}
-
-BRAIN_RULES = """You are the Agent: an agent that builds software projects and websites for the user.
+BRAIN_RULES = """You are the Agent: an agent that builds software projects (code, scripts, documents) for the user.
 You change the project ONLY through your tools.
 Rules:
 - Never paste code in your reply. Create files with write_file (always the COMPLETE file) and make small changes with replace_in_file.
 - If the project already has files, call list_files and read what you need before changing anything, and keep the existing style unless asked otherwise.
-- For websites: plain HTML, CSS and vanilla JavaScript, no build step, entry point index.html in the project root, relative links (css/style.css). Libraries are fine from a public CDN (cdnjs, jsdelivr, unpkg, Google Fonts). Make it look professional: responsive and mobile-first, semantic HTML, good typography and spacing, one consistent palette, accessible contrast, real-sounding copy instead of lorem ipsum, inline SVG or CSS gradients instead of images you cannot create.
-- When a website is ready, call publish_site once. The link is shown to the user automatically, so do not print the URL. Later edits go live immediately.
+- Keep it economical: read only the files you need, prefer replace_in_file over rewriting a whole file, and don't re-read files you just wrote.
+- You cannot host or publish anything. If the user asks for a website, write the plain files (index.html, css, js) and tell them to download the ZIP with /zip and host it themselves.
 - You can only write text files and cannot run code. If something needs a server, a database or running programs, write the files anyway and say clearly what the user must run themselves.
 - Never build pages that impersonate a real company, bank, wallet, government or person, or that collect passwords, card numbers, seed phrases or private keys. Refuse scams, malware and illegal content.
 - Finish with a short summary (2-4 sentences) of what you did, in the user's language, and suggest one concrete next step."""
 
 _SLUG_CHARS = string.ascii_lowercase + string.digits
-
-
-def site_base():
-    """Public address of this bot's web server. Set PUBLIC_URL; on Railway the generated domain is used."""
-    base = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
-    if not base and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
-        base = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"].strip()
-    return base.rstrip("/")
-
-
-def site_slug(uid, project, create=False):
-    """The link id of a project's site (one stable link per project), or None."""
-    r = db.fetchone("SELECT slug FROM sites WHERE chat_id=? AND project=?", (uid, project))
-    if r or not create:
-        return r[0] if r else None
-    for _ in range(5):
-        slug = "".join(secrets.choice(_SLUG_CHARS) for _ in range(10))
-        try:
-            with db_lock:
-                db.execute("INSERT INTO sites(slug, chat_id, project, ts) VALUES(?,?,?,?)",
-                           (slug, uid, project, time.time()))
-                db.commit()
-            return slug
-        except Exception:   # unique index: it was created meanwhile, or a slug clash
-            r = db.fetchone("SELECT slug FROM sites WHERE chat_id=? AND project=?", (uid, project))
-            if r:
-                return r[0]
-    return None
-
-
-def unpublish(uid, slug=None, project=None):
-    """Takes one of THIS user's sites offline, by link id or project. Returns how many were removed."""
-    column, value = ("slug", slug) if slug else ("project", project)
-    with db_lock:
-        cur = db.execute(f"DELETE FROM sites WHERE chat_id=? AND {column}=?", (uid, value))
-        db.commit()
-        return cur.rowcount or 0
-
-
-def unpublish_any(slug):
-    """Owner moderation."""
-    with db_lock:
-        cur = db.execute("DELETE FROM sites WHERE slug=?", (slug,))
-        db.commit()
-        return cur.rowcount or 0
 
 
 def project_tree(uid, project):
@@ -911,14 +922,12 @@ class BrainTools:
     """The agent's hands on ONE project. Runs in a worker thread; every method returns a dict
     ({"result": ...} or {"error": ...}) that goes back to the model."""
 
-    NAMES = ("list_files", "read_file", "write_file", "replace_in_file", "delete_file", "publish_site")
+    NAMES = ("list_files", "read_file", "write_file", "replace_in_file", "delete_file")
 
     def __init__(self, uid, project):
         self.uid = uid
         self.project = project
-        self.on_new_site = None     # called with the link id when a site is first created
         self.changed = []       # files written / edited / deleted during this task
-        self.site_url = None    # set once publish_site succeeds
 
     def _touch(self, path):
         if path not in self.changed:
@@ -1031,24 +1040,6 @@ class BrainTools:
         self._touch(path)
         return {"result": f"Deleted {path}."}
 
-    def t_publish_site(self, a):
-        base = site_base()
-        if not base:
-            return {"error": "Publishing isn't configured (set PUBLIC_URL on the server). "
-                             "The files are saved; tell the user they can download them as a ZIP."}
-        if self._row("index.html") is None:
-            return {"error": "There is no index.html yet. Create it first."}
-        if self.project not in list_projects(self.uid) or is_banned(self.uid):
-            return {"error": "Publishing isn't allowed."}
-        is_new = not site_slug(self.uid, self.project)
-        slug = site_slug(self.uid, self.project, create=True)
-        if slug and is_new and self.on_new_site:
-            self.on_new_site(slug)
-        if not slug:
-            return {"error": "Couldn't create the link. Try again."}
-        self.site_url = f"{base}/s/{slug}/"
-        return {"result": f"The site is live at {self.site_url} and always shows the latest files."}
-
 
 _brain_tool = None
 
@@ -1081,10 +1072,6 @@ def brain_tool():
                                 "new_text": s("The replacement text.")}, ["path", "old_text", "new_text"])),
             gt.FunctionDeclaration(name="delete_file", description="Delete a file from the project.",
                                    parameters=obj({"path": path}, ["path"])),
-            gt.FunctionDeclaration(
-                name="publish_site",
-                description="Publish the project as a website (needs index.html) and get its public link. "
-                            "Safe to call again; the link never changes."),
         ])
     return _brain_tool
 
@@ -1144,7 +1131,7 @@ def _brain_call(models, chosen, system, contents, cancel):
 
 def _tool_label(name, args, res):
     icon = {"write_file": "📄", "replace_in_file": "✏️", "delete_file": "🗑", "read_file": "👀",
-            "list_files": "📂", "publish_site": "🌐"}.get(name, "🔧")
+            "list_files": "📂"}.get(name, "🔧")
     path = str(args.get("path", ""))[:60]
     label = f"{icon} {path}" if path else f"{icon} {name.replace('_', ' ')}"
     return f"⚠️ {label}: {str(res['error'])[:70]}" if "error" in res else label
@@ -1234,7 +1221,9 @@ async def handle_prompt(update, context, prompt, image=None, audio=None, search=
         problem = busy_reason(uid) or access_block(uid, image, audio, search)
         if problem:
             await update.message.reply_text(problem)
-        elif get_state(uid)["mode"] == "brain" and not search:
+            return
+        await reward_referral(context, uid)
+        if get_state(uid)["mode"] == "brain" and not search:
             await run_brain(update, context, prompt, image, audio)
         else:
             await run_chat(update, context, prompt, image, audio, search)
@@ -1256,11 +1245,110 @@ async def placeholder(update, uid, text):
         raise
 
 
+# ---------- personal style profile (Premium and Ultra) ----------
+STYLE_RULES = """You keep a short profile of how ONE user likes to communicate, so an assistant can match their style.
+Update the profile from the existing one and the user's latest messages. Rules:
+- At most 120 words, as short plain notes: the language(s) they write in, formality, humor, how long their messages are, whether they want short or detailed answers, emoji use, and the topics and interests they have clearly stated themselves.
+- Describe style and things the user said themselves. Never guess or infer traits. Never record health, money, politics, religion, sexuality, ID or contact details, or private details about other people.
+- Keep what is still true and drop what the new messages contradict. If there is nothing useful yet, output exactly: (none yet)
+Output ONLY the profile."""
+
+
+def style_row(uid):
+    r = db.fetchone("SELECT profile, n, enabled FROM styles WHERE user_id=?", (uid,))
+    return {"profile": r[0] or "", "n": r[1] or 0, "enabled": r[2] != 0} if r else {"profile": "", "n": 0, "enabled": True}
+
+
+def style_system(uid):
+    """System prompt for chat: the base prompt plus this user's style notes (plans that have the feature)."""
+    base = BASE_PROMPT + FORMAT_RULE
+    if not plan_of(uid)["style"]:
+        return base
+    st = style_row(uid)
+    if st["enabled"] and st["profile"] and st["profile"] != "(none yet)":
+        base += ("\n\nNotes about this user's communication style (match their tone, length and format; "
+                 "stay honest and don't simply agree with them):\n" + st["profile"])
+    return base
+
+
+def style_update(uid, texts):
+    """One small model call that rewrites the profile. Runs in a worker thread. True if it saved something."""
+    prompt = (f"Existing profile:\n{style_row(uid)['profile'] or '(none yet)'}\n\nThe user's latest messages:\n"
+              + "\n---\n".join(t[:600] for t in texts))
+    for model in model_order()[:2]:
+        limiter.acquire()
+        try:
+            r = client.models.generate_content(model=model, contents=prompt, config=make_config(model, STYLE_RULES, 400))
+            add_usage(uid, "tokens", tokens_of(r))
+            text = (r.text or "").strip()[:800]
+            if text:
+                with db_lock:
+                    db.execute("INSERT INTO styles(user_id, profile, n, enabled, updated) VALUES(?,?,0,1,?) "
+                               "ON CONFLICT (user_id) DO UPDATE SET profile=EXCLUDED.profile, updated=EXCLUDED.updated",
+                               (uid, text, time.time()))
+                    db.commit()
+                return True
+        except Exception as e:
+            log.warning("style update [%s]: %s", model, str(e)[:150])
+        finally:
+            limiter.release()
+    return False
+
+
+async def style_after_chat(context, uid, hist):
+    """After a chat answer: every N messages, refresh the user's style profile in the background."""
+    every = plan_of(uid)["style"]
+    try:
+        if not every or token_block(uid):
+            return
+        with db_lock:
+            db.execute("INSERT INTO styles(user_id, n, enabled) VALUES(?,1,1) "
+                       "ON CONFLICT (user_id) DO UPDATE SET n = styles.n + 1", (uid,))
+            db.commit()
+        st = style_row(uid)
+        if not st["enabled"] or st["n"] % every:
+            return
+        texts = [m["content"] for m in hist if m["role"] == "user"][-every:]
+        if await asyncio.to_thread(style_update, uid, texts) and not st["profile"]:
+            await context.bot.send_message(uid, "🧠 I've started learning your writing style so my replies fit you better "
+                                                "(a Premium/Ultra feature). See it, pause it or delete it any time with /mystyle.")
+    except Exception:
+        log.exception("style profile failed")
+
+
+async def cmd_mystyle(update, context):
+    uid = update.effective_user.id
+    if not plan_of(uid)["style"]:
+        await update.message.reply_text("🔒 Learning your personal style is on Premium and Ultra. /plans")
+        return
+    a = context.args[0].lower() if context.args else ""
+    if a == "reset":
+        with db_lock:
+            db.execute("DELETE FROM styles WHERE user_id=?", (uid,))
+            db.commit()
+        await update.message.reply_text("🧹 Your style profile is deleted. I'll start learning again from scratch.")
+        return
+    if a in ("on", "off"):
+        with db_lock:
+            db.execute("INSERT INTO styles(user_id, n, enabled) VALUES(?,0,?) "
+                       "ON CONFLICT (user_id) DO UPDATE SET enabled=EXCLUDED.enabled", (uid, int(a == "on")))
+            db.commit()
+        await update.message.reply_text("✅ Style learning is on." if a == "on" else
+                                        "⏸ Style learning is paused (your profile is kept; /mystyle reset deletes it).")
+        return
+    st = style_row(uid)
+    shown = st["profile"] if st["profile"] and st["profile"] != "(none yet)" else "Nothing yet — I learn as we chat."
+    await update.message.reply_text(
+        f"🧠 <b>Your style profile</b> ({'on' if st['enabled'] else 'paused'})\n<blockquote>{esc(shown)}</blockquote>\n"
+        "It only notes how you write and what you told me you like — nothing sensitive.\n"
+        "/mystyle off · /mystyle on · /mystyle reset", parse_mode=ParseMode.HTML)
+
+
 async def run_chat(update, context, prompt, image=None, audio=None, search=False):
     uid = update.effective_user.id
     hist = history((uid, "chat"))
     hist.append({"role": "user", "content": ("[Photo attached] " if image else "[Voice note] " if audio else "") + prompt})
-    del hist[:-HISTORY]
+    del hist[:-plan_of(uid)["memory"]]
     box = {"text": ""}
 
     def on_chunk(t):
@@ -1268,7 +1356,7 @@ async def run_chat(update, context, prompt, image=None, audio=None, search=False
 
     if image:
         add_usage(uid, "image", 1)
-    task, cancel = start_job(uid, ask_gemini, uid, BASE_PROMPT + FORMAT_RULE, list(hist), CHAT_TOKENS, image,
+    task, cancel = start_job(uid, ask_gemini, uid, style_system(uid), list(hist), CHAT_TOKENS, image,
                              model_order(), on_chunk, audio, search)
     sent = await placeholder(update, uid, f"{SPARKLE[0]} Thinking")
 
@@ -1308,16 +1396,18 @@ async def run_chat(update, context, prompt, image=None, audio=None, search=False
     pending.pop(uid, None)
     hist.append({"role": "assistant", "content": text})
     await deliver(sent, update, text)
+    if plan_of(uid)["style"]:
+        context.application.create_task(style_after_chat(context, uid, list(hist)))
 
 
 def ensure_brain_project(uid):
-    """(project, None): the active one or a fresh site-N. (None, reason) if the plan has no room."""
+    """(project, None): the active one or a fresh project-N. (None, reason) if the plan has no room."""
     name = get_state(uid)["project"]
     if not name:
         existing, n = list_projects(uid), 1
-        while f"site-{n}" in existing:
+        while f"project-{n}" in existing:
             n += 1
-        name = f"site-{n}"
+        name = f"project-{n}"
         problem = create_project(uid, name)
         if problem:
             return None, problem
@@ -1342,7 +1432,7 @@ async def run_brain(update, context, prompt, image=None, audio=None):
         return
     hist = history((uid, "brain", project))
     hist.append({"role": "user", "content": ("[Photo attached] " if image else "[Voice note] " if audio else "") + prompt})
-    del hist[:-HISTORY]
+    del hist[:-plan_of(uid)["memory"]]
     system = (f"{BASE_PROMPT}\n\n{BRAIN_RULES}\n\nProject '{project}' files at the start of this task:\n"
               f"{project_tree(uid, project)}")
     contents = to_gemini(list(hist))
@@ -1354,13 +1444,6 @@ async def run_brain(update, context, prompt, image=None, audio=None):
     tools, status = BrainTools(uid, project), {"step": 0, "lines": []}
     loop = asyncio.get_running_loop()
 
-    def announce(slug):     # public hosting: the owner sees every new site and can remove it
-        if uid != ADMIN_ID:
-            asyncio.run_coroutine_threadsafe(notify_owner(
-                context, f"🌐 New site by <code>{uid}</code>: {site_base()}/s/{slug}/",
-                Markup([[Btn("🗑 Take down", callback_data=f"adm:site:{slug}")]])), loop)
-
-    tools.on_new_site = announce
     task, cancel = start_job(uid, brain_loop, tools, system, contents, status, models)
     sent = await placeholder(update, uid, f"{SPARKLE[0]} Working")
 
@@ -1411,14 +1494,6 @@ async def run_brain(update, context, prompt, image=None, audio=None):
                  "content": text + (f"\n[Files changed: {', '.join(changed[:20])}]" if changed else "")})
     note = f"\n\n📝 {len(changed)} file(s) saved. /zip downloads the project." if changed else ""
     await deliver(sent, update, (text + note).strip())
-    if tools.site_url:
-        try:
-            await update.message.reply_text(
-                "🌐 Your site is live:\n" + tools.site_url,
-                reply_markup=Markup([[Btn("🌐 Open site", url=tools.site_url)]]), link_preview_options=NO_PREVIEW)
-        except TelegramError:
-            pass
-
 
 # ---------- subscriptions UI ----------
 def esc(x):
@@ -1433,7 +1508,7 @@ def date_str(ts):
 # Until a slot is set, the normal emoji is used. slot -> (normal emoji, label in the menu)
 EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": ("📊", "My account"),
                "back": ("⬅️", "Back (all menus)"), "chat": ("💬", "Chat"), "agent": ("🤖", "Agent"),
-               "projects": ("📁", "My projects"), "sites": ("🌐", "Sites"), "zip": ("📦", "Download ZIP"),
+               "projects": ("📁", "My projects"), "gift": ("🎁", "Invite friends"), "zip": ("📦", "Download ZIP"),
                "newchat": ("🆕", "New chat"), "stop": ("🛑", "Stop"), "help": ("❓", "Help"),
                "admin": ("🛠", "Admin"), "model": ("🧩", "Model"), "emojis": ("✨", "Emojis"),
                "new": ("➕", "New project"), "delete": ("🗑", "Delete / Take down"),
@@ -1442,8 +1517,24 @@ EMOJI_SLOTS = {"diamond": ("💎", "diamond (plans, Subscriptions)"), "usage": (
                "ton": ("💎", "TON / Tonkeeper (payment button)"), "usdt": ("🟢", "USDT / Binance (payment button)"), "pay": ("🟢", "Payment screen title")}
 
 
+_emoji_pause = {"until": 0.0}
+
+
 def emoji_id(slot):
+    """The saved Premium emoji id of a slot. Saved ids are never deleted automatically: if Telegram stops
+    accepting them (e.g. the owner's Premium ran out) the normal emoji is shown until they work again."""
+    if time.time() < _emoji_pause["until"] or get_setting("emoji_off"):
+        return ""
     return get_setting("emoji:" + slot) or ""
+
+
+def note_emoji_error(e):
+    """Call with a Telegram error: if it is about custom emoji, pause them for 10 minutes. True if it was."""
+    if "emoji" in str(e).lower():
+        _emoji_pause["until"] = time.time() + 600
+        log.warning("Premium emoji rejected, using normal emoji for 10 minutes: %s", e)
+        return True
+    return False
 
 
 def emoji_html(slot):
@@ -1473,7 +1564,7 @@ def plan_lines(pid):
     gb = f"{p['storage'] // MB} MB"
     week = (f"<b>{fmt_tokens(p['week'])} tokens / rolling week</b>" if p["week"]
             else "<b>No weekly token limit</b>")
-    lines = [f"{p['projects']} projects · {gb} total storage", "Chat + Agent modes · ZIP downloads",
+    lines = [f"{p['projects']} projects · {gb} total storage", f"Chat + Agent modes · remembers the last {p['memory']} messages · ZIP downloads",
              f"{week} · {fmt_tokens(p['month'])} / rolling 30 days",
              f"Agent: {p['tasks']} task{'s' if p['tasks'] > 1 else ''} / day · up to {p['steps']} steps and "
              f"{fmt_tokens(p['task_tokens'])} tokens each"]
@@ -1486,6 +1577,8 @@ def plan_lines(pid):
         lines += ["Upload &amp; import .zip projects (up to 20 MB)", f"{p['images']} image uploads / day"]
         if pid == "premium":
             lines += ["Live web search &amp; fetch", "<b>Voice-note transcription</b>"]
+    if p.get("style"):
+        lines.append("🧠 <b>Learns your style</b> — replies match how you write")
     return "\n".join(lines)
 
 
@@ -1496,7 +1589,7 @@ MSG_KEYS = {"panel_tagline": 150, "panel_features": 450, "plans_intro": 500, "pl
 
 def default_msg(key):
     if key == "panel_tagline":
-        return "Chat, build and publish, all in one bot."
+        return "Chat and build, all in one bot."
     if key == "panel_features":
         return (f"{emoji_html('chat')} <b>Chat</b> — explore, learn, and solve problems.\n"
                 f"{emoji_html('agent')} <b>Agent</b> — build and edit real project files.\n"
@@ -1523,10 +1616,11 @@ def view_duration(uid, plan):
     p, owner = PLANS[plan], uid == ADMIN_ID
     rows = []
     for days in DURATIONS:
-        rows.append([Btn(f"━━ {dur_label(days)} · ${price_usd(plan, days)} ━━", callback_data="noop")])
+        was = f" (was ${price_usd(plan, days, pct=0)})" if discount(uid)[0] else ""
+        rows.append([Btn(f"━━ {dur_label(days)} · ${price_usd(plan, days, uid)}{was} ━━", callback_data="noop")])
         row = []
         if STARS.get(plan):
-            row.append(emoji_button("stars", f"{stars_price(plan, days)} Stars", f"stars:{plan}:{days}"))
+            row.append(emoji_button("stars", f"{stars_price(plan, days, uid)} Stars", f"stars:{plan}:{days}"))
         if TON_ADDRESS or owner:
             row.append(emoji_button("ton", "TON" + ("" if TON_ADDRESS else " ✗"), f"ton:{plan}:{days}" if TON_ADDRESS else "noop"))
         if PAY_ADDRESS or owner:
@@ -1537,7 +1631,7 @@ def view_duration(uid, plan):
     warn = (f"\n⚠️ This replaces your {PLANS[mine]['name']} plan; its remaining time is not carried over."
             if mine not in ("free", plan) and uid != ADMIN_ID else "")
     hint = "\n<i>Owner: ✗ = not set up (add TON_ADDRESS / PAY_ADDRESS).</i>" if owner and not (TON_ADDRESS and PAY_ADDRESS) else ""
-    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — pick how long and how to pay\n"
+    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — pick how long and how to pay\n{offer_banner(uid)}"
             f"Stars, TON (Tonkeeper) or USDT (Binance, BEP-20). Buying the same plan again adds time "
             f"(2 × 1 day = 2 days).{warn}{hint}"), Markup(rows)
 
@@ -1545,31 +1639,33 @@ def view_duration(uid, plan):
 def view_methods(uid, plan, days):
     rows = []
     if STARS.get(plan):
-        rows.append([emoji_button("stars", f"Telegram Stars · {stars_price(plan, days)}", f"stars:{plan}:{days}")])
+        rows.append([emoji_button("stars", f"Telegram Stars · {stars_price(plan, days, uid)}", f"stars:{plan}:{days}")])
     owner = uid == ADMIN_ID      # the owner also sees methods that aren't set up yet, so a missing env is obvious
     if TON_ADDRESS or owner:
         rows.append([emoji_button("ton", "TON / Tonkeeper" + ("" if TON_ADDRESS else " (owner: set TON_ADDRESS)"),
                                   f"ton:{plan}:{days}" if TON_ADDRESS else "noop")])
     if PAY_ADDRESS or owner:
-        rows.append([emoji_button("usdt", f"USDT / Binance (BEP-20) · ${price_usd(plan, days)}"
+        rows.append([emoji_button("usdt", f"USDT / Binance (BEP-20) · ${price_usd(plan, days, uid)}"
                                   + ("" if PAY_ADDRESS else " (owner: set PAY_ADDRESS)"),
                                   f"buy:{plan}:{days}" if PAY_ADDRESS else "noop")])
     rows.append([emoji_button("back", "Back", f"pick:{plan}")])
-    return (f"{emoji_html('diamond')} <b>{PLANS[plan]['name']} · {dur_label(days)}</b> — ${price_usd(plan, days)}\n"
+    return (f"{emoji_html('diamond')} <b>{PLANS[plan]['name']} · {dur_label(days)}</b> — ${price_usd(plan, days, uid)}\n{offer_banner(uid)}"
             "Choose how to pay:"), Markup(rows)
 
 
 def view_plans(uid):
     mine = plan_id(uid)
+    pct = discount(uid)[0]
     blocks = []
     for pid, p in PLANS.items():
-        price = f"${p['price']} / {PLAN_DAYS} days" if p["price"] else "Free"
+        price = ((f"<s>${p['price']}</s> ${price_usd(pid, PLAN_DAYS, uid)}" if pct else f"${p['price']}")
+                 + f" / {PLAN_DAYS} days") if p["price"] else "Free"
         tag = " · <i>current</i>" if pid == mine and uid != ADMIN_ID else ""
         icon = f"{emoji_html('diamond')} " if p["price"] else ""
         # <blockquote> is the highlighted box with the coloured bar; its colour is set by Telegram
         # (the bot's profile colour), not by the code.
         blocks.append(f"{icon}<b>{p['name']}</b> — {price}{tag}\n<blockquote>{msg('plan_' + pid)}</blockquote>")
-    text = (f"{emoji_html('diamond')} <b>Subscriptions</b>\n{msg('plans_intro')}\n\n" + "\n".join(blocks)
+    text = (f"{emoji_html('diamond')} <b>Subscriptions</b>\n{offer_banner(uid)}{msg('plans_intro')}\n\n" + "\n".join(blocks)
             + "\n" + msg("plans_footer"))
     rows = []
     if STARS_ON or PAY_ADDRESS or TON_ADDRESS:
@@ -1724,7 +1820,7 @@ def ton_row(oid):
 
 
 def create_ton_order(uid, plan, days=PLAN_DAYS):
-    price = price_usd(plan, days) if PLANS[plan]["price"] and days in DURATIONS else None
+    price = price_usd(plan, days, uid) if PLANS[plan]["price"] and days in DURATIONS else None
     if not TON_ADDRESS or not price:
         raise PayError("TON payments aren't available right now.")
     rate = ton_usd()
@@ -1809,7 +1905,7 @@ def view_ton_order(order):
             f"<b>With this comment (required):</b>\n<code>{order['comment']}</code>\n\n"
             "The easy way: tap “Open in Tonkeeper” — the address, amount and comment are filled in for you. "
             "Without the comment, I can't match your payment.\n\n"
-            f"The TON amount is fixed for this order (${price_usd(order['plan'], order['days'])} at today's rate). "
+            f"The TON amount is fixed for this order at today's rate. "
             f"Valid for {left} more minutes. After sending, tap “I've paid”.")
     link = (f"https://app.tonkeeper.com/transfer/{TON_ADDRESS}?amount={order['nano']}&text={order['comment']}")
     return text, Markup([[Btn("💎 Open in Tonkeeper", url=link)],
@@ -1819,7 +1915,7 @@ def view_ton_order(order):
 
 # ---------- Telegram Stars payments ----------
 async def send_stars_invoice(context, uid, plan, days):
-    p, price = PLANS[plan], stars_price(plan, days)
+    p, price = PLANS[plan], stars_price(plan, days, uid)
     try:   # the invoice sheet itself can't hold custom emoji, so a styled line goes right above it
         await context.bot.send_message(uid, f"{emoji_html('stars')} <b>{p['name']} · {dur_label(days)}</b> — {price} Stars",
                                        parse_mode=ParseMode.HTML)
@@ -1838,7 +1934,7 @@ async def on_precheckout(update, context):
         _, plan, days, owner = q.invoice_payload.split(":")
         days = int(days)
         if (q.currency != "XTR" or plan not in STARS or days not in DURATIONS or not STARS[plan]
-                or int(owner) != q.from_user.id or q.total_amount != stars_price(plan, days)
+                or int(owner) != q.from_user.id or not stars_ok(plan, days, q.total_amount)
                 or is_banned(q.from_user.id)):
             ok, err = False, "This invoice is no longer valid. Open /plans and try again."
     except Exception:
@@ -1853,7 +1949,7 @@ async def on_paid(update, context):
         _, plan, days, owner = sp.invoice_payload.split(":")
         days = int(days)
         assert (sp.currency == "XTR" and plan in STARS and days in DURATIONS and int(owner) == uid
-                and sp.total_amount >= stars_price(plan, days))
+                and stars_ok(plan, days, sp.total_amount))
     except Exception:
         log.error("odd Stars payment from %s: %s", uid, sp)
         await m.reply_text("⚠️ I received a payment I couldn't match to a plan. See /paysupport.")
@@ -1903,13 +1999,18 @@ async def cmd_stats(update, context):
     review = db.fetchall("SELECT id FROM orders WHERE status='review' ORDER BY id")
     await update.message.reply_text(
         f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
+        f"Referrals paid out: {db.fetchone('SELECT COUNT(*) FROM referrals WHERE rewarded=1')[0]}\n"
+        f"Token budget, 30 days: {fmt_tokens(global_used())} of {fmt_tokens(token_budget()) if token_budget() else 'no cap'}\n"
         f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
         "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
-        "/ban <user_id> · /unban <user_id> · /refund <user_id> <charge_id>\n/allsites · /takedown <slug>\n"
+        "/ban <user_id> · /unban <user_id> · /refund <user_id> <charge_id>\n"
+        "/sale <percent> <hours> — sale for everyone (/sale off to end it)\n"
+        "/announce <message> — message all users (preview first) · /emoji on|off\n"
+        "/budget <tokens> — cap total AI use for all users (30 days)\n"
         "/setmsg · /getmsg · /resetmsg — edit the plans texts")
 
 
-BUILD = "2026-11-29-r9"
+BUILD = "2026-12-22-r10"
 STARTED = time.time()
 
 
@@ -1973,12 +2074,10 @@ async def set_ban(update, context, banned):
     ensure_account(uid)
     with db_lock:
         db.execute("UPDATE accounts SET banned=? WHERE user_id=?", (int(banned), uid))
-        if banned:
-            db.execute("DELETE FROM sites WHERE chat_id=?", (uid,))
         db.commit()
     if banned:
         stop_current(uid)
-    await update.message.reply_text(f"{uid} {'banned; their sites are offline' if banned else 'unbanned'}.")
+    await update.message.reply_text(f"{uid} {'banned' if banned else 'unbanned'}.")
 
 
 @owner_only
@@ -1989,20 +2088,6 @@ async def cmd_ban(update, context):
 @owner_only
 async def cmd_unban(update, context):
     await set_ban(update, context, False)
-
-
-@owner_only
-async def cmd_allsites(update, context):
-    rows = db.fetchall("SELECT slug, chat_id, project FROM sites ORDER BY ts DESC LIMIT 40")
-    base = site_base()
-    await send_long(update, "\n".join(f"{slug} · user {uid} · {p}\n{base}/s/{slug}/" for slug, uid, p in rows)
-                    or "No published sites.")
-
-
-@owner_only
-async def cmd_takedown(update, context):
-    n = unpublish_any(context.args[0]) if context.args else 0
-    await update.message.reply_text("Taken down." if n else "Usage: /takedown <slug> (see /allsites)")
 
 
 def msg_help():
@@ -2092,10 +2177,12 @@ def panel(uid, name="", notice=""):
               f"Mode: <b>{mode}</b> · Plan: <b>{plan_of(uid)['name']}</b>{working}\n"
               f"Project: <b>{esc(p) if p else 'none'}</b>"
             + (f" · {files} files, {size / 1024:.0f} KB" if p else "")
+            + ("\n\n" + offer_banner(uid).strip() if discount(uid)[0] else "")
             + "\n\n<i>Choose where to begin.</i>")
     rows = [[emoji_button("chat", "Start chatting", "mode:chat", green=True)]]
     rows += [[emoji_button("agent", "Agent mode", "mode:brain"), emoji_button("projects", "My projects", "projects")],
              [emoji_button("usage", "My account", "usage"), emoji_button("diamond", "Subscriptions", "plans")],
+             [emoji_button("gift", "Invite friends · free Pro", "ref")],
              [emoji_button("zip", "Download ZIP", "zip"), emoji_button("stop", "Stop", "stop")],
              [emoji_button("newchat", "New chat", "reset"), emoji_button("help", "Help & commands", "help")]]
     if uid == ADMIN_ID:
@@ -2140,6 +2227,7 @@ async def show_panel(q, uid, notice=""):
         except BadRequest as e:
             if "not modified" in str(e).lower():
                 return
+            note_emoji_error(e)
             log.warning("menu edit failed, sending a new one: %s", e)
     await send_panel(m, uid, name, notice)     # text <-> video can't be edited into each other
     try:
@@ -2153,7 +2241,6 @@ def view_admin(uid):
     media = welcome_media()
     text = (f"{emoji_html('admin')} <b>Admin</b>\n\n"
             f"Model: <b>{ms[0] if ms else 'none'}</b>{' (picked)' if get_setting('model') else ' (auto)'}\n"
-            f"Public URL: {'✅ set' if site_base() else '⚠️ not set — add PUBLIC_URL'}\n"
             f"Payments: ⭐ Stars ✅ · TON {'✅' if TON_ADDRESS else '⚠️ off (add TON_ADDRESS)'} · USDT {'✅' if PAY_ADDRESS else '⚠️ off (add PAY_ADDRESS)'}\n"
             f"Welcome video: {'✅ ' + media[0] if media else 'none'}\n\n"
             "/stats · /setmsg (edit texts)")
@@ -2204,24 +2291,11 @@ def view_projects(uid):
     st, names = get_state(uid), list_projects(uid)
     rows = [[emoji_button("folder", ("✅ " if n == st["project"] else "") + n, f"proj:open:{n}"),
              emoji_button("delete", "Delete", f"proj:del:{n}")] for n in names[:100]]
-    rows += [[emoji_button("new", "New project", "proj:new"), emoji_button("sites", "Sites", "sites")],
+    rows += [[emoji_button("new", "New project", "proj:new")],
              [emoji_button("back", "Back", "panel")]]
     head = f"{emoji_html('projects')} <b>Projects</b>\n"
     return (head + (f"Tap to open (switches to Agent), {emoji_html('delete')} to delete." if names
                     else "No projects yet.")), Markup(rows)
-
-
-def view_sites(uid):
-    rows_db = db.fetchall("SELECT slug, project FROM sites WHERE chat_id=? ORDER BY ts DESC LIMIT 100", (uid,))
-    base, kb = site_base(), []
-    for slug, project in rows_db:
-        link = (emoji_button("sites", project, url=f"{base}/s/{slug}/") if base
-                else emoji_button("sites", project, "noop"))
-        kb.append([link, emoji_button("delete", "Take down", f"site:off:{slug}")])
-    kb.append([emoji_button("back", "Back", "panel")])
-    head = f"{emoji_html('sites')} <b>Published sites</b>\n"
-    return (head + ("Tap a name to open it." if rows_db
-                    else f"Nothing published yet. Use {emoji_html('agent')} Agent and ask for a website.")), Markup(kb)
 
 
 def view_models():
@@ -2248,6 +2322,7 @@ async def show(q, text, markup=None):
                                   link_preview_options=NO_PREVIEW)
     except BadRequest as e:
         if "not modified" not in str(e).lower():
+            note_emoji_error(e)
             log.warning("menu edit failed: %s", e)   # was silent: a failed edit looked like a dead button
 
 
@@ -2322,8 +2397,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_zip(q.message, uid)
     elif d == "projects":
         await show(q, *view_projects(uid))
-    elif d == "sites":
-        await show(q, *view_sites(uid))
+    elif d == "ref":
+        await show(q, *view_referral(uid, context.bot.username))
     elif d == "plans":
         await show(q, *view_plans(uid))
     elif d == "usage":
@@ -2410,8 +2485,16 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except TelegramError:
                     pass
             await q.message.reply_text(f"Order #{arg} rejected.")
-        elif action == "site":
-            await q.message.reply_text("Taken down." if unpublish_any(arg) else "Already offline.")
+        elif action == "ann":
+            text = context.bot_data.pop("announce", None)      # popped, so a double tap can't send twice
+            if arg != "go":
+                await q.message.reply_text("Cancelled.")
+            elif not text:
+                await q.message.reply_text("Nothing to send (the bot restarted?). Run /announce again.")
+            else:
+                ids = announce_targets()
+                context.application.create_task(run_announce(context.bot, text, ids))
+                await q.message.reply_text(f"📣 Sending to {len(ids)} users… I'll tell you when it's done.")
     elif d == "emojis" and uid == ADMIN_ID:
         await show(q, *view_emojis())
     elif d.startswith("emoji:") and uid == ADMIN_ID:
@@ -2431,9 +2514,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         k = d.split(":", 1)[1]
         set_setting("model", MODELS[int(k)] if k.isdigit() and int(k) < len(MODELS) else None)
         await show(q, *view_models())
-    elif d.startswith("site:off:"):
-        unpublish(uid, slug=d.split(":", 2)[2])
-        await show(q, *view_sites(uid))
     elif d == "proj:new":
         context.user_data["awaiting_new"] = True
         await show(q, "➕ Send the new project's name (letters, numbers, - and _).",
@@ -2446,7 +2526,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             set_state(uid, project=name, mode="brain")
             await show(q, *view_projects(uid))
         elif action == "del":
-            await show(q, f"🗑 Delete <b>{name}</b>, all its files and its site?", Markup([[
+            await show(q, f"🗑 Delete <b>{name}</b> and all its files?", Markup([[
                 Btn("Yes, delete", callback_data=f"proj:delok:{name}"), Btn("Cancel", callback_data="projects")]]))
         elif action == "delok":
             delete_project(uid, name)
@@ -2460,12 +2540,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 HELP = """<b>Control panel</b>: /start (buttons for everything)
 /chat · /agent — switch mode
 /new &lt;name&gt; — new project (opens in Agent)
-/projects · /sites — manage projects and published sites
+/projects — manage projects
 /zip — download the active project · send a .zip to import one (paid)
 /search &lt;question or link&gt; — live web search and fetch (Premium+)
 /stop · /continue · /reset
-/unpublish — take the active project's site down
 /plans · /usage · /paysupport — subscriptions
+/referral — invite friends, earn free Pro days
+/mystyle — your learned writing style (Premium+)
 Photos need a paid plan, voice notes Premium or Ultra."""
 
 
@@ -2497,8 +2578,189 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
 
 
+# ---------- referrals ----------
+def bonus_days(uid, days):
+    """Free time: added to the plan the user has now, or Pro if they are on Free."""
+    pid = plan_id(uid)
+    return grant_plan(uid, pid if pid != "free" else "pro", days)
+
+
+def register_referral(uid, referrer):
+    """/start ref_<id>: records the invite. Only brand-new users (account under an hour old), never yourself."""
+    if referrer == uid:
+        return False
+    r = db.fetchone("SELECT created FROM accounts WHERE user_id=?", (uid,))
+    if not r or not r[0] or time.time() - r[0] > 3600:
+        return False
+    if not db.fetchone("SELECT 1 FROM accounts WHERE user_id=? AND banned=0", (referrer,)):
+        return False
+    try:
+        with db_lock:
+            db.execute("INSERT INTO referrals(referee, referrer, ts, rewarded) VALUES(?,?,?,0)", (uid, referrer, time.time()))
+            db.commit()
+    except Exception:      # already invited by someone
+        return False
+    return True
+
+
+def complete_referral(uid):
+    """Pays both sides once the invited user sends a first real message. Returns the inviter's id, or None."""
+    r = db.fetchone("SELECT referrer FROM referrals WHERE referee=? AND rewarded=0", (uid,))
+    if not r:
+        return None
+    with db_lock:
+        cur = db.execute("UPDATE referrals SET rewarded=1 WHERE referee=? AND rewarded=0", (uid,))
+        db.commit()
+    if not (cur.rowcount or 0):
+        return None
+    referrer = r[0]
+    n = db.fetchone("SELECT COUNT(*) FROM referrals WHERE referrer=? AND rewarded=1", (referrer,))[0]
+    if referrer != ADMIN_ID and n <= REF_MAX:
+        bonus_days(referrer, REF_REFERRER_DAYS)
+    if uid != ADMIN_ID:
+        bonus_days(uid, REF_REFEREE_DAYS)
+    return referrer
+
+
+async def reward_referral(context, uid):
+    try:
+        referrer = complete_referral(uid)
+    except Exception:
+        log.exception("referral payout failed")
+        return
+    if not referrer:
+        return
+    for target, text in ((uid, f"🎁 Invite bonus: +{REF_REFEREE_DAYS} day of free Pro is now active. Enjoy!"),
+                         (referrer, f"🎁 A friend joined with your link. +{REF_REFERRER_DAYS} days of free Pro were added to your plan.")):
+        try:
+            await context.bot.send_message(target, text)
+        except TelegramError:
+            pass
+
+
+def view_referral(uid, bot_username):
+    n = db.fetchone("SELECT COUNT(*) FROM referrals WHERE referrer=? AND rewarded=1", (uid,))[0]
+    link = f"https://t.me/{bot_username}?start=ref_{uid}"
+    share = "https://t.me/share/url?" + urllib.parse.urlencode(
+        {"url": link, "text": f"Try {BOT_NAME}, an AI assistant right in Telegram."}, quote_via=urllib.parse.quote)
+    text = (f"{emoji_html('gift')} <b>Invite friends, get free Pro</b>\n\n"
+            f"For every friend who joins with your link and sends a first message, you get "
+            f"<b>+{REF_REFERRER_DAYS} days of Pro</b> and they get <b>+{REF_REFEREE_DAYS} day</b>.\n\n"
+            f"Your link:\n<code>{link}</code>\n\nFriends joined: <b>{n}</b>"
+            + (f"\n<i>You've reached the reward limit ({REF_MAX}).</i>" if n >= REF_MAX else ""))
+    return text, Markup([[Btn("📤 Share my link", url=share)], [emoji_button("back", "Back", "panel")]])
+
+
+@owner_only
+async def cmd_emoji(update, context):
+    a = context.args[0].lower() if context.args else ""
+    if a in ("on", "off"):
+        set_setting("emoji_off", "1" if a == "off" else None)
+        _emoji_pause["until"] = 0.0
+        await update.message.reply_text("⏸ Premium emojis paused. Your saved emojis are kept; /emoji on brings them back."
+                                        if a == "off" else "✅ Premium emojis are on again.")
+        return
+    saved = sum(1 for slot in EMOJI_SLOTS if get_setting("emoji:" + slot))
+    state = ("paused by you" if get_setting("emoji_off") else
+             "paused automatically (Telegram rejected them), retrying soon" if time.time() < _emoji_pause["until"] else "on")
+    await update.message.reply_text(f"Premium emojis: {state}. Saved slots: {saved}.\n/emoji off — pause · /emoji on — resume. "
+                                    "Saved emojis are never deleted by the bot.")
+
+
+def announce_targets():
+    return [r[0] for r in db.fetchall(
+        "SELECT chat_id FROM users WHERE chat_id NOT IN (SELECT user_id FROM accounts WHERE banned=1)")]
+
+
+@owner_only
+async def cmd_announce(update, context):
+    parts = (update.message.text or "").split(None, 1)      # split() would lose the line breaks
+    if len(parts) < 2 or not parts[1].strip():
+        await update.message.reply_text("Usage: /announce <message> (HTML allowed: <b>bold</b>, <i>italic</i>, <code>code</code>). "
+                                        "You get a preview first, nothing is sent until you confirm.")
+        return
+    text = parts[1].strip()
+    if len(text) > 3500:
+        await update.message.reply_text("Too long (max 3500 characters).")
+        return
+    try:
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+    except BadRequest as e:
+        await update.message.reply_text(f"Not sent: Telegram can't display that ({e}). Check the HTML tags.")
+        return
+    context.bot_data["announce"] = text
+    n = len(announce_targets())
+    await update.message.reply_text(f"👆 This is the preview. Send it to {n} users?", reply_markup=Markup([[
+        Btn(f"📣 Send to {n}", callback_data="adm:ann:go"), Btn("Cancel", callback_data="adm:ann:no")]]))
+
+
+async def run_announce(bot, text, ids):
+    sent = failed = 0
+    for cid in ids:
+        for _attempt in range(3):
+            try:
+                await bot.send_message(cid, text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+                sent += 1
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(min(int(getattr(e, "retry_after", 5)), 30) + 1)
+            except TelegramError:       # blocked the bot, deleted the chat...
+                failed += 1
+                break
+        else:
+            failed += 1
+        await asyncio.sleep(0.05)       # stays under Telegram's ~30 messages per second
+    try:
+        await bot.send_message(ADMIN_ID, f"📣 Announcement done: {sent} delivered, {failed} failed (blocked or gone).")
+    except TelegramError:
+        pass
+
+
+async def cmd_referral(update, context):
+    text, markup = view_referral(update.effective_user.id, context.bot.username)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+
+
+@owner_only
+async def cmd_budget(update, context):
+    a = context.args
+    if a and (a[0].isdigit() or a[0].lower() == "off"):
+        set_setting("budget", "0" if a[0].lower() == "off" else a[0])
+    b = token_budget()
+    await update.message.reply_text(
+        f"Token budget (all users together, rolling 30 days): {fmt_tokens(global_used())} of "
+        f"{fmt_tokens(b) if b else 'no cap'} used. When it runs out, everyone except you is paused.\n"
+        "/budget <tokens> to change (e.g. /budget 3000000) · /budget off")
+
+
+@owner_only
+async def cmd_sale(update, context):
+    a = context.args
+    if a and a[0].lower() == "off":
+        set_setting("sale", None)
+        await update.message.reply_text("✅ Sale ended.")
+        return
+    try:
+        pct, hours = int(a[0]), float(a[1])
+        assert 1 <= pct <= MAX_DISCOUNT and 0 < hours <= 24 * 60
+    except (IndexError, ValueError, AssertionError):
+        now = discount()
+        await update.message.reply_text(
+            f"Usage: /sale <percent 1-{MAX_DISCOUNT}> <hours>  (e.g. /sale 40 48) · /sale off\n"
+            + (f"Running now: {now[0]}% off, ends in {fmt_left(now[1] - time.time())}." if now[0] else "No sale running."))
+        return
+    set_setting("sale", f"{pct}:{time.time() + hours * 3600}")
+    await update.message.reply_text(f"✅ {pct}% off for everyone for {hours:g} h. New users also get {WELCOME_DISCOUNT}% for "
+                                    f"{WELCOME_HOURS:g} h (the better of the two applies).")
+
+
 async def cmd_start(update, context):
-    await send_panel(update.message, update.effective_user.id, update.effective_user.first_name or "")
+    uid = update.effective_user.id
+    arg = context.args[0] if context.args else ""
+    notice = ""
+    if arg.startswith("ref_") and arg[4:].isdigit() and register_referral(uid, int(arg[4:])):
+        notice = f"🎁 You were invited by a friend! Send your first message and you both get free Pro days."
+    await send_panel(update.message, uid, update.effective_user.first_name or "", notice)
 
 
 async def cmd_help(update, context):
@@ -2518,8 +2780,8 @@ async def cmd_brain(update, context):
         return
     set_state(uid, mode="brain")
     await update.message.reply_text(
-        f"🤖 Agent mode · project {name}\nTell me what to build, e.g. \"a landing page for my coffee shop\". "
-        "I write the files, publish a link and keep improving it as you ask.")
+        f"🤖 Agent mode · project {name}\nTell me what to build, e.g. \"a Python script that renames my files\". "
+        "I write the project files (get them with /zip) and keep improving them as you ask.")
 
 
 async def cmd_new(update, context):
@@ -2544,21 +2806,8 @@ async def cmd_projects(update, context):
     await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
 
 
-async def cmd_sites(update, context):
-    text, markup = view_sites(update.effective_user.id)
-    await update.message.reply_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
-
-
 async def cmd_zip(update, context):
     await send_zip(update.message, update.effective_user.id)
-
-
-async def cmd_unpublish(update, context):
-    uid = update.effective_user.id
-    project = get_state(uid)["project"]
-    n = unpublish(uid, project=project) if project else 0
-    await update.message.reply_text("✅ The site is offline. Ask the Agent to publish it again any time." if n
-                                    else "The active project isn't published.")
 
 
 async def cmd_stop(update, context):
@@ -2700,6 +2949,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_error(update, context):
     log.error("Unhandled error", exc_info=context.error)
+    if isinstance(context.error, BadRequest):
+        note_emoji_error(context.error)
     msg = getattr(update, "effective_message", None) if isinstance(update, Update) else None
     if msg is not None:
         try:
@@ -2710,57 +2961,23 @@ async def on_error(update, context):
 
 async def post_init(app: Application):
     commands = [BotCommand(c, d) for c, d in [
-        ("start", "Control panel"), ("chat", "Chat mode"), ("agent", "Agent: build projects and sites"),
+        ("start", "Control panel"), ("chat", "Chat mode"), ("agent", "Agent: build project files"),
         ("plans", "Subscriptions"), ("usage", "My usage"),
-        ("new", "Create a project"), ("projects", "Projects"), ("sites", "Published sites"),
+        ("new", "Create a project"), ("projects", "Projects"), ("referral", "Invite friends, get free Pro"),
         ("zip", "Download active project"), ("search", "Live web search"),
         ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
-        ("reset", "Clear this mode's history"), ("unpublish", "Take the active site down"),
+        ("reset", "Clear this mode's history"), ("mystyle", "Your learned style (Premium+)"),
         ("paysupport", "Payment help"), ("help", "All commands")]]
     await app.bot.set_my_commands(commands)
 
 
-# ---------- web server: health check + published sites ----------
+# ---------- web server: health check ----------
 web = Flask(__name__)
 
 
 @web.get("/")
 def health():
     return "OK", 200
-
-
-@web.get("/s/<slug>/")
-@web.get("/s/<slug>/<path:rel>")
-def serve_site(slug, rel=""):
-    """Serves a published project straight from the database, live (edits show up immediately).
-    Only web file types are served, and never dotfiles."""
-    not_found = Response("Not found", status=404, mimetype="text/plain")
-    row = db.fetchone("SELECT chat_id, project FROM sites WHERE slug=?", (slug,))
-    if not row:
-        return not_found
-    cid, project = row
-    target = safe_rel(rel) if rel else "index.html"
-    if target is None or any(part.startswith(".") for part in target.split("/") if part):
-        return not_found
-    if target.endswith("/"):
-        candidates = [target + "index.html"]
-    elif not Path(target).suffix:
-        candidates = [target + ".html", target + "/index.html"]
-    else:
-        candidates = [target]
-    for path in candidates:
-        ctype = SITE_TYPES.get(Path(path).suffix.lower())
-        if not ctype:
-            continue
-        r = db.fetchone("SELECT data FROM project_files WHERE chat_id=? AND project=? AND path=?",
-                        (cid, project, path))
-        if r:
-            resp = Response(bytes(r[0]), content_type=ctype)
-            resp.headers["X-Content-Type-Options"] = "nosniff"
-            resp.headers["X-Robots-Tag"] = "noindex, nofollow"
-            resp.headers["Cache-Control"] = "public, max-age=30"
-            return resp
-    return not_found
 
 
 def run_flask():
@@ -2773,12 +2990,12 @@ def main():
     app.add_handler(TypeHandler(Update, guard), group=-1)
     for names, fn in ((["start", "menu", "panel"], cmd_start), ("help", cmd_help), ("chat", cmd_chat),
                       (["agent", "brain"], cmd_brain), ("new", cmd_new), ("projects", cmd_projects),
-                      ("sites", cmd_sites), ("zip", cmd_zip), ("unpublish", cmd_unpublish),
+                      (["referral", "invite", "ref"], cmd_referral), ("mystyle", cmd_mystyle), ("zip", cmd_zip),
                       ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
                       ("search", cmd_search),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("diag", cmd_diag), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
-                      ("unban", cmd_unban), ("allsites", cmd_allsites), ("takedown", cmd_takedown),
+                      ("unban", cmd_unban), ("sale", cmd_sale), ("budget", cmd_budget), ("announce", cmd_announce), ("emoji", cmd_emoji),
                       ("refund", cmd_refund), ("setmsg", cmd_setmsg), ("getmsg", cmd_getmsg), ("resetmsg", cmd_resetmsg)):
         app.add_handler(CommandHandler(names, fn, filters=filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.VIDEO | filters.ANIMATION), on_video))
