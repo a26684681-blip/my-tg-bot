@@ -267,11 +267,11 @@ DAY = 86400
 PLANS = {
     "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=40_000, month=100_000, tasks=1, steps=6, task_tokens=40_000,
                     zip_import=False, images=0, search=False, voice=False, memory=10, style=None),
-    "pro":     dict(name="Pro", price="4.99", projects=20, storage=200 * MB, week=600_000, month=1_500_000, tasks=5, steps=15, task_tokens=150_000,
+    "pro":     dict(name="Pro", price="4.99", projects=20, storage=200 * MB, week=1_200_000, month=3_000_000, tasks=5, steps=15, task_tokens=150_000,
                     zip_import=True, images=100, search=False, voice=False, memory=50, style=None),
-    "premium": dict(name="Premium", price="9.99", projects=50, storage=500 * MB, week=None, month=3_000_000, tasks=10, steps=25, task_tokens=250_000,
+    "premium": dict(name="Premium", price="9.99", projects=50, storage=500 * MB, week=None, month=6_000_000, tasks=10, steps=25, task_tokens=250_000,
                     zip_import=True, images=200, search=True, voice=True, memory=80, style=20),
-    "ultra":   dict(name="Ultra", price="24.99", projects=100, storage=1024 * MB, week=None, month=7_000_000, tasks=20, steps=40, task_tokens=400_000,
+    "ultra":   dict(name="Ultra", price="24.99", projects=100, storage=1024 * MB, week=None, month=14_000_000, tasks=20, steps=40, task_tokens=400_000,
                     zip_import=True, images=None, search=True, voice=True, memory=120, style=10),
 }
 # The owner (ADMIN_CHAT_ID) has no limits.
@@ -414,23 +414,53 @@ def used(uid, kind, seconds):
     return int(r[0])
 
 
-TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "1000000"))   # tokens per rolling 30 days, ALL users together; 0 = no cap
+FREE_BUDGET = int(os.environ.get("FREE_BUDGET", "500000"))   # tokens shared by all FREE users per period; 0 = no cap
+BUDGET_HOURS = max(1, int(os.environ.get("BUDGET_HOURS", "24")))  # the shared budget resets this often
 
 
 def token_budget():
-    v = get_setting("budget")
-    return int(v) if v and v.isdigit() else TOKEN_BUDGET
+    v = get_setting("free_budget")
+    return int(v) if v and v.isdigit() else FREE_BUDGET
+
+
+def period_start():
+    now = time.time()
+    start = now - now % (BUDGET_HOURS * 3600)
+    try:    # a manual refill restarts the count
+        return max(start, float(get_setting("refill_at") or 0))
+    except ValueError:
+        return start
+
+
+def total_used():
+    """Tokens used by everyone (owner and paid users too) in the last 24 hours."""
+    r = db.fetchone("SELECT COALESCE(SUM(amount), 0) FROM usage_log WHERE kind='tokens' AND ts>?", (time.time() - DAY,))
+    return int(r[0])
+
+
+def pool_text():
+    b, u = token_budget(), global_used()
+    left = fmt_tokens(max(0, b - u)) if b else "no cap"
+    return (f"Free pool: {fmt_tokens(u)} used of {fmt_tokens(b) if b else 'no cap'} · left: {left}\n"
+            f"Everyone, last 24 h: {fmt_tokens(total_used())}")
+
+
+POOL_BUTTON = Markup([[Btn("🔄 Refill pool", callback_data="pool:refill")]])
 
 
 def global_used():
-    r = db.fetchone("SELECT COALESCE(SUM(amount), 0) FROM usage_log WHERE kind='tokens' AND ts>?", (time.time() - 30 * DAY,))
+    """Tokens used by free users in the current period (owner and paid users don't count)."""
+    r = db.fetchone("SELECT COALESCE(SUM(amount), 0) FROM usage_log WHERE kind='tokens' AND ts>=? AND user_id<>? "
+                    "AND user_id NOT IN (SELECT user_id FROM accounts WHERE expires>?)",
+                    (period_start(), ADMIN_ID, time.time()))
     return int(r[0])
 
 
 def token_block(uid):
     """Why this user can't spend more tokens right now, or None."""
-    if uid != ADMIN_ID and token_budget() and global_used() >= token_budget():
-        return "⏳ The bot has used up its AI budget for now. Please try again later."
+    if uid != ADMIN_ID and plan_id(uid) == "free" and token_budget() and global_used() >= token_budget():
+        return ("⏳ Free usage is full for now. It resets in "
+                f"{fmt_left(BUDGET_HOURS * 3600 - time.time() % (BUDGET_HOURS * 3600))}, or see /plans.")
     p = plan_of(uid)
     for limit, seconds, label in ((p["week"], 7 * DAY, "weekly"), (p["month"], 30 * DAY, "30-day")):
         if limit is not None and used(uid, "tokens", seconds) >= limit:
@@ -2000,14 +2030,14 @@ async def cmd_stats(update, context):
     await update.message.reply_text(
         f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
         f"Referrals paid out: {db.fetchone('SELECT COUNT(*) FROM referrals WHERE rewarded=1')[0]}\n"
-        f"Token budget, 30 days: {fmt_tokens(global_used())} of {fmt_tokens(token_budget()) if token_budget() else 'no cap'}\n"
+        f"{pool_text()}\n"
         f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
         "/grant <user_id> <pro|premium|ultra|free> [days]\n/approve <order>\n"
         "/ban <user_id> · /unban <user_id> · /refund <user_id> <charge_id>\n"
         "/sale <percent> <hours> — sale for everyone (/sale off to end it)\n"
         "/announce <message> — message all users (preview first) · /emoji on|off\n"
-        "/budget <tokens> — cap total AI use for all users (30 days)\n"
-        "/setmsg · /getmsg · /resetmsg — edit the plans texts")
+        "/budget <tokens> — cap AI use for all free users together\n"
+        "/setmsg · /getmsg · /resetmsg — edit the plans texts", reply_markup=POOL_BUTTON)
 
 
 BUILD = "2026-12-22-r10"
@@ -2386,6 +2416,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(q, HELP, Markup([[emoji_button("back", "Back", "panel")]]))
     elif d == "admin" and uid == ADMIN_ID:
         await show(q, *view_admin(uid))
+    elif d == "pool:refill" and uid == ADMIN_ID:
+        set_setting("refill_at", str(time.time()))
+        await q.message.reply_text("✅ Pool refilled.\n" + pool_text())
     elif d == "video:set" and uid == ADMIN_ID:
         context.user_data["await_video"] = True
         await show(q, "🎬 Send me ONE video or GIF to show on top of the main menu. A short, silent clip "
@@ -2725,12 +2758,10 @@ async def cmd_referral(update, context):
 async def cmd_budget(update, context):
     a = context.args
     if a and (a[0].isdigit() or a[0].lower() == "off"):
-        set_setting("budget", "0" if a[0].lower() == "off" else a[0])
-    b = token_budget()
+        set_setting("free_budget", "0" if a[0].lower() == "off" else a[0])
     await update.message.reply_text(
-        f"Token budget (all users together, rolling 30 days): {fmt_tokens(global_used())} of "
-        f"{fmt_tokens(b) if b else 'no cap'} used. When it runs out, everyone except you is paused.\n"
-        "/budget <tokens> to change (e.g. /budget 3000000) · /budget off")
+        f"{pool_text()}\nResets every {BUDGET_HOURS} h, or tap Refill.\n"
+        "/budget <tokens> to change the pool size (e.g. /budget 3000000) · /budget off", reply_markup=POOL_BUTTON)
 
 
 @owner_only
