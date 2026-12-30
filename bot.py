@@ -182,6 +182,10 @@ try:    # when the account was created (NULL for accounts that existed before th
 except Exception:
     pass
 db.execute("DELETE FROM usage_log WHERE ts<?", (time.time() - 31 * 86400,))
+db.execute(f"CREATE TABLE IF NOT EXISTS user_totals(user_id {T_INT} PRIMARY KEY, name TEXT, tokens {T_INT} DEFAULT 0)")
+if not db.fetchone("SELECT 1 FROM user_totals LIMIT 1"):     # first run: start from the history that's left
+    db.execute("INSERT INTO user_totals(user_id, tokens) SELECT user_id, SUM(amount) FROM usage_log "
+               "WHERE kind='tokens' GROUP BY user_id")
 db.commit()
 
 histories = {}   # (uid, "chat") or (uid, "brain", project) -> list of {"role", "content"}
@@ -405,6 +409,9 @@ def add_usage(uid, kind, amount):
     with db_lock:
         db.execute("INSERT INTO usage_log(user_id, kind, amount, ts) VALUES(?,?,?,?)",
                    (uid, kind, int(amount), time.time()))
+        if kind == "tokens":
+            db.execute("INSERT INTO user_totals(user_id, tokens) VALUES(?,?) ON CONFLICT (user_id) "
+                       "DO UPDATE SET tokens = user_totals.tokens + EXCLUDED.tokens", (uid, int(amount)))
         db.commit()
 
 
@@ -902,6 +909,8 @@ def split_md(text, limit=3000):
 
 async def deliver(sent, update, out):
     """Replace the streaming placeholder with the final formatted answer."""
+    if "```" in out:
+        out += "\n\n📝 Note: AI-written code can have mistakes. Test it before you use it."
     chunks = split_md(out)
     first = chunks[0]
     if not (await safe_edit(sent, md_to_html(first)) or await safe_edit(sent, first, html_mode=False)):
@@ -2027,8 +2036,17 @@ async def cmd_stats(update, context):
     tokens = db.fetchone("SELECT COALESCE(SUM(amount),0) FROM usage_log WHERE kind='tokens' AND ts>?",
                          (now - DAY,))[0]
     review = db.fetchall("SELECT id FROM orders WHERE status='review' ORDER BY id")
+    active = db.fetchone("SELECT COUNT(DISTINCT user_id) FROM usage_log WHERE ts>? AND user_id<>?",
+                         (now - DAY, ADMIN_ID))[0]
+    top = await top_users(context.bot)
+    days = []
+    for i in range(7):
+        n = db.fetchone("SELECT COUNT(DISTINCT user_id) FROM usage_log WHERE ts>? AND ts<=? AND user_id<>?",
+                        (now - (i + 1) * DAY, now - i * DAY, ADMIN_ID))[0]
+        days.append(f"{date_str(now - i * DAY)}: {n}")
+    daily = "\n".join(days)
     await update.message.reply_text(
-        f"Users: {users}\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
+        f"Users: {users}\nActive in last 24 h: {active}\nActive per day (24 h up to each date):\n{daily}\nTop 10 by tokens:\n{top}\n\nActive paid: {paid}\nTokens, 24 h: {fmt_tokens(int(tokens))}\n"
         f"Referrals paid out: {db.fetchone('SELECT COUNT(*) FROM referrals WHERE rewarded=1')[0]}\n"
         f"{pool_text()}\n"
         f"Orders to review: {', '.join('#' + str(r[0]) for r in review) or 'none'}\n\n"
@@ -2583,6 +2601,35 @@ HELP = """<b>Control panel</b>: /start (buttons for everything)
 Photos need a paid plan, voice notes Premium or Ultra."""
 
 
+_names = {}
+
+
+def save_name(uid, name):
+    """Remembers the username for /stats; writes only when it changes."""
+    if _names.get(uid) == name:
+        return
+    with db_lock:
+        db.execute("INSERT INTO user_totals(user_id, name) VALUES(?,?) ON CONFLICT (user_id) "
+                   "DO UPDATE SET name = EXCLUDED.name", (uid, name))
+        db.commit()
+    _names[uid] = name
+
+
+async def top_users(bot):
+    rows = db.fetchall("SELECT user_id, name, tokens FROM user_totals WHERE tokens>0 AND user_id<>? "
+                       "ORDER BY tokens DESC LIMIT 10", (ADMIN_ID,))
+    lines = []
+    for i, (uid, name, tokens) in enumerate(rows, 1):
+        if not name:      # hasn't written since this update: ask Telegram
+            try:
+                chat = await bot.get_chat(uid)
+                name = "@" + chat.username if chat.username else chat.first_name
+            except TelegramError:
+                pass
+        lines.append(f"{i}. {name or 'unknown'} · {fmt_tokens(int(tokens))} · ID {uid}")
+    return "\n".join(lines) or "none yet"
+
+
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Runs before every handler: private chats only, registers the user, blocks banned users."""
     user, chat = update.effective_user, update.effective_chat
@@ -2600,6 +2647,7 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
         raise ApplicationHandlerStop
     ensure_account(user.id)
+    save_name(user.id, "@" + user.username if user.username else user.first_name or "")
     if update.message and (update.message.text or "").startswith("/"):
         context.user_data.pop("await_tx", None)
         context.user_data.pop("awaiting_new", None)
@@ -2990,7 +3038,41 @@ async def on_error(update, context):
             pass
 
 
+db.execute(f"CREATE TABLE IF NOT EXISTS reminders(user_id {T_INT}, expires {T_REAL}, stage INTEGER)")
+db.commit()
+
+
+async def send_reminders(bot):
+    """One message about 3 days before a plan ends and one in the last day."""
+    now = time.time()
+    rows = db.fetchall("SELECT user_id, plan, expires FROM accounts WHERE plan<>'free' AND expires>? "
+                       "AND expires<=? AND banned=0", (now, now + 3 * DAY))
+    for uid, plan, expires in rows:
+        stage = 1 if expires - now <= DAY else 3
+        if db.fetchone("SELECT 1 FROM reminders WHERE user_id=? AND expires=? AND stage=?", (uid, expires, stage)):
+            continue
+        try:
+            await bot.send_message(uid, f"⏰ Your {plan.title()} plan ends in {fmt_left(expires - now)}. "
+                                        "Renew with /plans. Buying the same plan adds time.")
+        except TelegramError as e:
+            log.warning("reminder to %s failed: %s", uid, e)
+        with db_lock:
+            db.execute("INSERT INTO reminders(user_id, expires, stage) VALUES(?,?,?)", (uid, expires, stage))
+            db.commit()
+        await asyncio.sleep(0.1)
+
+
+async def reminder_loop(bot):
+    while True:
+        try:
+            await send_reminders(bot)
+        except Exception:
+            log.exception("reminder loop")
+        await asyncio.sleep(3600)
+
+
 async def post_init(app: Application):
+    app.bot_data["reminders"] = asyncio.create_task(reminder_loop(app.bot))
     commands = [BotCommand(c, d) for c, d in [
         ("start", "Control panel"), ("chat", "Chat mode"), ("agent", "Agent: build project files"),
         ("plans", "Subscriptions"), ("usage", "My usage"),
