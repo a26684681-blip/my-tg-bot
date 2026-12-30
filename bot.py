@@ -5,6 +5,7 @@ Env: TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, ADMIN_CHAT_ID (required; the owner)
      DATABASE_URL (Postgres, optional) · GEMINI_MODELS · TON_ADDRESS · WELCOME_DISCOUNT · WELCOME_HOURS
      SYSTEM_PROMPT · GEMINI_RPM · GEMINI_CONCURRENCY · WORKERS
 """
+import mimetypes
 import os, io, re, json, time, random, zipfile, threading, logging, asyncio, secrets, string
 import urllib.request, urllib.parse, zlib
 from contextlib import contextmanager
@@ -22,7 +23,7 @@ from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, M
                           CallbackQueryHandler, TypeHandler, PreCheckoutQueryHandler, ContextTypes, filters)
 import google.genai as genai
 from google.genai import types as gt
-from flask import Flask
+from flask import Flask, Response
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -931,6 +932,8 @@ def split_md(text, limit=3000):
 async def deliver(sent, update, out):
     """Replace the streaming placeholder with the final formatted answer."""
     if "```" in out:
+        if out.count("```") % 2:      # a cut-off reply: close the code block so the note stays outside
+            out += "\n```"
         out += "\n\n📝 Note: AI-written code can have mistakes. Test it before you use it."
     chunks = split_md(out)
     first = chunks[0]
@@ -1637,6 +1640,11 @@ def plan_lines(pid):
         lines += ["Upload &amp; import .zip projects (up to 20 MB)", f"{p['images']} image uploads / day"]
         if pid == "premium":
             lines += ["Live web search &amp; fetch", "<b>Voice-note transcription</b>"]
+    if pid != "free":
+        levels = {"pro": "Mid", "premium": "Mid, High", "ultra": "Mid, High, Ultra"}[pid]
+        lines.append(f"🧠 <b>Think Deeper</b>: {levels} (uses 1.5x tokens)")
+    if pid == "ultra":
+        lines.append(f"🌐 <b>Website publishing</b>: up to {MAX_SITES} live links")
     if p.get("style"):
         lines.append("🧠 <b>Learns your style</b> — replies match how you write")
     return "\n".join(lines)
@@ -2251,6 +2259,8 @@ def panel(uid, name="", notice=""):
     rows = [[emoji_button("chat", "Start chatting", "mode:chat", green=True)]]
     rows += [[emoji_button("agent", "Agent mode", "mode:brain"), emoji_button("projects", "My projects", "projects")],
              [emoji_button("usage", "My account", "usage"), emoji_button("diamond", "Subscriptions", "plans")],
+             [Btn(f"🧠 Think Deeper: {(think_level(uid) or 'off').title()}" if think_allowed(uid)
+                  else "🔒 Think Deeper · Pro", callback_data="think:menu")],
              [emoji_button("gift", "Invite friends · free Pro", "ref")],
              [emoji_button("zip", "Download ZIP", "zip"), emoji_button("stop", "Stop", "stop")],
              [emoji_button("newchat", "New chat", "reset"), emoji_button("help", "Help & commands", "help")]]
@@ -2455,6 +2465,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(q, HELP, Markup([[emoji_button("back", "Back", "panel")]]))
     elif d == "admin" and uid == ADMIN_ID:
         await show(q, *view_admin(uid))
+    elif d == "think:menu":
+        if think_allowed(uid):
+            text, markup = think_view(uid)
+            await q.message.reply_text(text, reply_markup=markup)
+        else:
+            await q.message.reply_text("🧠 Think Deeper gives smarter, more careful answers. It's in Pro and up.",
+                                       reply_markup=Markup([[Btn("💎 See plans", callback_data="plans")]]))
+    elif d.startswith("think:"):
+        if set_think(uid, d[6:]):
+            text, markup = think_view(uid)
+            await safe_edit(q.message, text, markup, html_mode=False)
+        else:
+            await q.message.reply_text("Your plan doesn't include that level. See /plans.")
     elif d == "pool:refill" and uid == ADMIN_ID:
         set_setting("refill_at", str(time.time()))
         await q.message.reply_text("✅ Pool refilled.\n" + pool_text())
@@ -2925,22 +2948,30 @@ async def cmd_reset(update, context):
     await update.message.reply_text("🧹 History cleared for this mode. Project files are untouched.")
 
 
+def think_view(uid):
+    now = think_level(uid) or "off"
+    buttons = [Btn(("✅ " if x == now else "") + x.title(), callback_data=f"think:{x}")
+               for x in ("off",) + think_allowed(uid)]
+    return (f"🧠 Think Deeper: {now}\nTap a level. Deeper answers are slower and use {THINK_COST}x tokens (chat mode).",
+            Markup([buttons]))
+
+
+def set_think(uid, level):
+    if level == "off" or level in think_allowed(uid):
+        set_setting(f"think:{uid}", None if level == "off" else level)
+        return True
+    return False
+
+
 async def cmd_think(update, context):
     uid = update.effective_user.id
-    allowed = think_allowed(uid)
-    if not allowed:
+    if not think_allowed(uid):
         await update.message.reply_text("🧠 Think Deeper is for paid plans. See /plans.")
         return
-    a = context.args[0].lower() if context.args else ""
-    if a == "off" or a in allowed:
-        set_setting(f"think:{uid}", None if a == "off" else a)
-    elif a in THINK:
-        await update.message.reply_text(f"Your plan doesn't include {a}. See /plans.")
-        return
-    await update.message.reply_text(
-        f"🧠 Think Deeper: {think_level(uid) or 'off'}\n"
-        + " · ".join(f"/think {x}" for x in allowed) + " · /think off\n"
-        f"Deeper answers are slower and use {THINK_COST}x tokens (chat mode).")
+    if context.args:
+        set_think(uid, context.args[0].lower())
+    text, markup = think_view(uid)
+    await update.message.reply_text(text, reply_markup=markup)
 
 
 async def cmd_search(update, context):
@@ -3117,7 +3148,7 @@ async def post_init(app: Application):
         ("plans", "Subscriptions"), ("usage", "My usage"),
         ("new", "Create a project"), ("projects", "Projects"), ("referral", "Invite friends, get free Pro"),
         ("zip", "Download active project"), ("search", "Live web search"),
-        ("think", "Think Deeper (paid plans)"), ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
+        ("think", "Think Deeper (paid plans)"), ("publish", "Publish a website (Ultra)"), ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
         ("reset", "Clear this mode's history"), ("mystyle", "Your learned style (Premium+)"),
         ("paysupport", "Payment help"), ("help", "All commands")]]
     await app.bot.set_my_commands(commands)
@@ -3132,6 +3163,95 @@ def health():
     return "OK", 200
 
 
+# ---------- websites (Ultra): /publish gives the active project a public link ----------
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+if not PUBLIC_URL:
+    PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
+    PUBLIC_URL = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"]
+MAX_SITES = 3
+PASSWORD_FIELD = re.compile(rb"""type\s*=\s*["']?password""", re.I)
+SITE_LABEL = (b'<div style="position:fixed;bottom:0;left:0;right:0;background:#111;color:#fff;font:12px sans-serif;'
+              b'text-align:center;padding:4px;z-index:2147483647">Made by a bot user. Never enter passwords '
+              b'or payment details.</div>')
+# sandbox without allow-forms: forms can't be sent and the page gets no access to this server's origin
+SITE_HEADERS = {"Content-Security-Policy": "sandbox allow-scripts allow-popups; form-action 'none'; connect-src 'none'",
+                "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "*",
+                "X-Robots-Tag": "noindex", "Cache-Control": "no-store"}
+
+
+def can_publish(uid):
+    return uid == ADMIN_ID or plan_id(uid) == "ultra"
+
+
+@web.get("/s/<slug>/")
+@web.get("/s/<slug>/<path:path>")
+def serve_site(slug, path="index.html"):
+    site = db.fetchone("SELECT chat_id, project FROM sites WHERE slug=?", (slug,))
+    if not site or not can_publish(site[0]):           # offline once the Ultra plan ends
+        return "Not found", 404
+    banned = db.fetchone("SELECT banned FROM accounts WHERE user_id=?", (site[0],))
+    r = db.fetchone("SELECT data FROM project_files WHERE chat_id=? AND project=? AND path=?",
+                    (site[0], site[1], path))
+    if (banned and banned[0]) or not r:
+        return "Not found", 404
+    data = bytes(r[0])
+    kind = mimetypes.guess_type(path)[0] or "text/plain"
+    if PASSWORD_FIELD.search(data):
+        return "This page was blocked: password fields aren't allowed.", 403
+    if kind == "text/html":
+        data += SITE_LABEL
+    return Response(data, mimetype=kind, headers=SITE_HEADERS)
+
+
+async def cmd_publish(update, context):
+    uid = update.effective_user.id
+    say = update.message.reply_text
+    if not can_publish(uid):
+        await say("🌐 Publishing websites is an Ultra feature. See /plans.")
+        return
+    project = get_state(uid)["project"]
+    if not PUBLIC_URL:
+        await say("Publishing isn't set up yet." + (" Add PUBLIC_URL to env." if uid == ADMIN_ID else ""))
+        return
+    paths = dict(project_files(uid, project)) if project else {}
+    if "index.html" not in paths:
+        await say("Open a project that has an index.html first. In /agent, ask: make me a website.")
+        return
+    if any(PASSWORD_FIELD.search(bytes(d)) for d in paths.values()):
+        await say("❌ Websites with password fields can't be published.")
+        return
+    old = db.fetchone("SELECT slug FROM sites WHERE chat_id=? AND project=?", (uid, project))
+    if old:
+        slug = old[0]
+    else:
+        count = db.fetchone("SELECT COUNT(*) FROM sites WHERE chat_id=?", (uid,))[0]
+        if uid != ADMIN_ID and count >= MAX_SITES:
+            await say(f"You already have {MAX_SITES} websites. Remove one with /unpublish.")
+            return
+        slug = secrets.token_urlsafe(9)
+        with db_lock:
+            db.execute("INSERT INTO sites(slug, chat_id, project, ts) VALUES(?,?,?,?)", (slug, uid, project, time.time()))
+            db.commit()
+    await say(f"🌐 Your website is live:\n{PUBLIC_URL}/s/{slug}/\n\nChanges to the project show up right away. "
+              f"/unpublish {slug} takes it offline.")
+
+
+async def cmd_unpublish(update, context):
+    uid = update.effective_user.id
+    if context.args:     # accepts the code or the whole link; the owner can remove any site
+        slug = context.args[0].rstrip("/").split("/")[-1]
+        row = db.fetchone("SELECT chat_id FROM sites WHERE slug=?", (slug,))
+        if row and (row[0] == uid or uid == ADMIN_ID):
+            with db_lock:
+                db.execute("DELETE FROM sites WHERE slug=?", (slug,))
+                db.commit()
+            await update.message.reply_text("✅ Website removed.")
+            return
+    rows = db.fetchall("SELECT slug, project FROM sites WHERE chat_id=? ORDER BY ts", (uid,))
+    await update.message.reply_text("\n".join(f"{p}: /unpublish {c}" for c, p in rows) or "You have no websites.")
+
+
 def run_flask():
     web.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)), threaded=True, use_reloader=False)
 
@@ -3144,7 +3264,7 @@ def main():
                       (["agent", "brain"], cmd_brain), ("new", cmd_new), ("projects", cmd_projects),
                       (["referral", "invite", "ref"], cmd_referral), ("mystyle", cmd_mystyle), ("zip", cmd_zip),
                       ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
-                      ("search", cmd_search), ("think", cmd_think),
+                      ("search", cmd_search), ("think", cmd_think), ("publish", cmd_publish), ("unpublish", cmd_unpublish),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("diag", cmd_diag), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
                       ("unban", cmd_unban), ("sale", cmd_sale), ("budget", cmd_budget), ("announce", cmd_announce), ("emoji", cmd_emoji),
