@@ -271,7 +271,7 @@ DAY = 86400
 PLANS = {
     "free":    dict(name="Free", price=None, projects=5, storage=50 * MB, week=40_000, month=100_000, tasks=1, steps=6, task_tokens=40_000,
                     zip_import=False, images=0, search=False, voice=False, memory=10, style=None),
-    "pro":     dict(name="Pro", price="4.99", projects=20, storage=200 * MB, week=1_200_000, month=3_000_000, tasks=5, steps=15, task_tokens=150_000,
+    "pro":     dict(name="Pro", price="4.99", projects=20, storage=200 * MB, week=None, month=3_000_000, tasks=5, steps=15, task_tokens=150_000,
                     zip_import=True, images=100, search=False, voice=False, memory=50, style=None),
     "premium": dict(name="Premium", price="9.99", projects=50, storage=500 * MB, week=None, month=6_000_000, tasks=10, steps=25, task_tokens=250_000,
                     zip_import=True, images=200, search=True, voice=True, memory=80, style=20),
@@ -285,12 +285,12 @@ OWNER_PLAN = dict(name="Owner", price=None, projects=10**9, storage=10**15, week
 PLAN_DAYS = 30
 # Durations a plan can be bought for: days -> (label, share of the monthly price). Buying the same plan again
 # adds the time on top (2 x 1 day = 2 days). Edit the shares to change the prices.
-DURATIONS = {1: ("1 day", Decimal("0.12")), 7: ("1 week", Decimal("0.40")), 30: ("1 month", Decimal("1"))}
+DURATIONS = {30: ("1 month", Decimal("1"))}
 # Telegram Stars (currency "XTR"): regular price of each plan for 30 days, in Stars (about the same dollars as the
 # USD price). Override with STARS_PRO / STARS_PREMIUM / STARS_ULTRA. 0 disables Stars for that plan.
 STARS = {"pro": int(os.environ.get("STARS_PRO", "250")),
          "premium": int(os.environ.get("STARS_PREMIUM", "500")),
-         "ultra": int(os.environ.get("STARS_ULTRA", "1250"))}
+         "ultra": int(os.environ.get("STARS_ULTRA", "1000"))}
 # Offers. Every NEW user gets WELCOME_DISCOUNT % off for WELCOME_HOURS after their first /start; the owner can also run a
 # sale for everybody with /sale <percent> <hours>. The best of the two applies (they don't stack).
 MAX_DISCOUNT = 90
@@ -738,6 +738,21 @@ def to_gemini(history):
 
 _thinking_mode = {}
 
+# Think Deeper (chat mode): level -> (Gemini thinking_level, max output tokens incl. thinking)
+THINK = {"mid": ("medium", 6000), "high": ("high", 10000), "ultra": ("high", 16000)}
+THINK_PLANS = {"pro": ("mid",), "premium": ("mid", "high"), "ultra": ("mid", "high", "ultra"),
+               "owner": ("mid", "high", "ultra")}
+THINK_COST = 1.5      # deeper answers count 1.5x against the user's tokens
+
+
+def think_allowed(uid):
+    return THINK_PLANS.get("owner" if uid == ADMIN_ID else plan_id(uid), ())
+
+
+def think_level(uid):
+    level = get_setting(f"think:{uid}")
+    return level if level in think_allowed(uid) else None     # an ended plan turns it off
+
 
 def make_config(model, system, max_tokens, search=False):
     kw = dict(system_instruction=system, max_output_tokens=max_tokens, temperature=0.6)
@@ -798,17 +813,22 @@ def ask_gemini(uid, system, history, max_tokens, image, models, on_chunk, audio,
     if search:  # Gemma can't search, so it must not answer a search request
         models = [m for m in models if "gemma" not in m]
     prompt_estimate = (len(system) + sum(len(m["content"]) for m in history)) // 4
+    level = think_level(uid)
     for model in models:
         for _ in range(2):
             if cancel.is_set():
                 return None
+            deep = level if "gemma" not in model else None
+            config = make_config(model, system, max(max_tokens, THINK[deep][1]) if deep else max_tokens, search)
+            if deep:
+                config.thinking_config = gt.ThinkingConfig(thinking_level=THINK[deep][0])
             limiter.acquire()
             acc, spent, started = "", 0, False
             try:
                 if cancel.is_set():
                     return None
                 for ch in client.models.generate_content_stream(
-                        model=model, contents=contents, config=make_config(model, system, max_tokens, search)):
+                        model=model, contents=contents, config=config):
                     started = True
                     spent = tokens_of(ch) or spent
                     if ch.text:
@@ -829,7 +849,8 @@ def ask_gemini(uid, system, history, max_tokens, image, models, on_chunk, audio,
             finally:
                 limiter.release()
                 if started:
-                    add_usage(uid, "tokens", spent or prompt_estimate + len(acc) // 4)
+                    cost = spent or prompt_estimate + len(acc) // 4
+                    add_usage(uid, "tokens", int(cost * THINK_COST) if deep else cost)
     return None
 
 
@@ -1636,7 +1657,7 @@ def default_msg(key):
     if key == "plans_intro":
         return "Choose the space that fits your projects."
     if key == "plans_footer":
-        return (f"Paid plans run for the time you buy (1 day, 1 week or 1 month). "
+        return (f"Paid plans run for the time you buy (1 month). "
                 "Buying the same plan again adds time. Existing projects are never deleted on expiry.\n"
                 "<i>Pay with Telegram Stars, TON (Tonkeeper or any wallet) or USDT on BEP-20.</i>")
     return plan_lines(key[len("plan_"):])
@@ -1670,9 +1691,9 @@ def view_duration(uid, plan):
     warn = (f"\n⚠️ This replaces your {PLANS[mine]['name']} plan; its remaining time is not carried over."
             if mine not in ("free", plan) and uid != ADMIN_ID else "")
     hint = "\n<i>Owner: ✗ = not set up (add TON_ADDRESS / PAY_ADDRESS).</i>" if owner and not (TON_ADDRESS and PAY_ADDRESS) else ""
-    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — pick how long and how to pay\n{offer_banner(uid)}"
+    return (f"{emoji_html('diamond')} <b>{p['name']}</b> — monthly plan, pick how to pay\n{offer_banner(uid)}"
             f"Stars, TON (Tonkeeper) or USDT (Binance, BEP-20). Buying the same plan again adds time "
-            f"(2 × 1 day = 2 days).{warn}{hint}"), Markup(rows)
+            f"(2 × 1 month = 60 days).{warn}{hint}"), Markup(rows)
 
 
 def view_methods(uid, plan, days):
@@ -2904,6 +2925,24 @@ async def cmd_reset(update, context):
     await update.message.reply_text("🧹 History cleared for this mode. Project files are untouched.")
 
 
+async def cmd_think(update, context):
+    uid = update.effective_user.id
+    allowed = think_allowed(uid)
+    if not allowed:
+        await update.message.reply_text("🧠 Think Deeper is for paid plans. See /plans.")
+        return
+    a = context.args[0].lower() if context.args else ""
+    if a == "off" or a in allowed:
+        set_setting(f"think:{uid}", None if a == "off" else a)
+    elif a in THINK:
+        await update.message.reply_text(f"Your plan doesn't include {a}. See /plans.")
+        return
+    await update.message.reply_text(
+        f"🧠 Think Deeper: {think_level(uid) or 'off'}\n"
+        + " · ".join(f"/think {x}" for x in allowed) + " · /think off\n"
+        f"Deeper answers are slower and use {THINK_COST}x tokens (chat mode).")
+
+
 async def cmd_search(update, context):
     q = " ".join(context.args).strip()
     if not q:
@@ -3078,7 +3117,7 @@ async def post_init(app: Application):
         ("plans", "Subscriptions"), ("usage", "My usage"),
         ("new", "Create a project"), ("projects", "Projects"), ("referral", "Invite friends, get free Pro"),
         ("zip", "Download active project"), ("search", "Live web search"),
-        ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
+        ("think", "Think Deeper (paid plans)"), ("stop", "Stop the current request"), ("continue", "Resume a stopped request"),
         ("reset", "Clear this mode's history"), ("mystyle", "Your learned style (Premium+)"),
         ("paysupport", "Payment help"), ("help", "All commands")]]
     await app.bot.set_my_commands(commands)
@@ -3105,7 +3144,7 @@ def main():
                       (["agent", "brain"], cmd_brain), ("new", cmd_new), ("projects", cmd_projects),
                       (["referral", "invite", "ref"], cmd_referral), ("mystyle", cmd_mystyle), ("zip", cmd_zip),
                       ("stop", cmd_stop), ("continue", cmd_continue), ("reset", cmd_reset),
-                      ("search", cmd_search),
+                      ("search", cmd_search), ("think", cmd_think),
                       (["plans", "subscribe"], cmd_plans), ("usage", cmd_usage), ("paysupport", cmd_paysupport),
                       ("stats", cmd_stats), ("diag", cmd_diag), ("grant", cmd_grant), ("approve", cmd_approve), ("ban", cmd_ban),
                       ("unban", cmd_unban), ("sale", cmd_sale), ("budget", cmd_budget), ("announce", cmd_announce), ("emoji", cmd_emoji),
